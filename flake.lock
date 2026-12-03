@@ -144,11 +144,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1796217776,
-        "narHash": "sha256-PzSZr3TEgiJaa9qvpqoBvKpeFy6gtffG+/1bf1gmtAo=",
+        "lastModified": 1796264471,
+        "narHash": "sha256-PMtXyl8qpxhC8RF2k06JrJXsNrgECXsm0xayZepdCkY=",
         "owner": "LoganEvans",
         "repo": "theta-utils",
-        "rev": "d6b85eca10768e20f165fe5a53f9f7b5c59ebe95",
+        "rev": "78e7979129dae7a27d61f426d7a267e09ff33522",
         "type": "github"
       },
       "original": {
