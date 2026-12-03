@@ -1,0 +1,12 @@
+# FILENAME: cmake/theta-thread-pool-deps.cmake.in
+
+find_dependency(Threads)
+find_dependency(absl)
+if(NOT TARGET theta::theta-queue AND "@THETA_THREAD_POOL_USES_PACKAGE_QUEUE@"
+                                     STREQUAL "ON")
+  find_dependency(theta-queue CONFIG HINTS "@THETA_QUEUE_PACKAGE_ROOT@")
+endif()
+if(NOT TARGET theta::theta-mutex AND "@THETA_THREAD_POOL_USES_PACKAGE_MUTEX@"
+                                     STREQUAL "ON")
+  find_dependency(theta-mutex CONFIG HINTS "@THETA_MUTEX_PACKAGE_ROOT@")
+endif()

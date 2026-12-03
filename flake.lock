@@ -1,0 +1,184 @@
+{
+  "nodes": {
+    "flake-utils": {
+      "inputs": {
+        "systems": "systems"
+      },
+      "locked": {
+        "lastModified": 1794427683,
+        "narHash": "sha256-o7ey9gEilsxaifqJWnBDlYSKbNWYQYtKwDyXeZU2kaU=",
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "rev": "cd489559845d81f673a12885576016c65cbe9363",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1794537146,
+        "narHash": "sha256-Wpz/7x/YWnDIBu7yj6ixe8j6fIMsidd9Y+o1PqPF3iM=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "d5cc6833999746cffdfe0598f7bc801a57b887a9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "flake-utils": [
+          "theta-utils",
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "theta-utils",
+          "nixpkgs"
+        ],
+        "theta-mutex": "theta-mutex",
+        "theta-queue": "theta-queue",
+        "theta-utils": "theta-utils",
+        "treefmt-nix": [
+          "theta-utils",
+          "treefmt-nix"
+        ]
+      }
+    },
+    "systems": {
+      "locked": {
+        "lastModified": 1791244623,
+        "narHash": "sha256-uuanbkFk8a313Zfrxdcz8Us/yQtaxNnKJtX8v0ZPpd8=",
+        "owner": "nix-systems",
+        "repo": "default",
+        "rev": "d36eeed142f88b5a636f2e3856a53c61654cf29b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-systems",
+        "repo": "default",
+        "type": "github"
+      }
+    },
+    "theta-mutex": {
+      "inputs": {
+        "flake-utils": [
+          "theta-mutex",
+          "theta-utils",
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "theta-mutex",
+          "theta-utils",
+          "nixpkgs"
+        ],
+        "theta-utils": [
+          "theta-utils"
+        ],
+        "treefmt-nix": [
+          "theta-mutex",
+          "theta-utils",
+          "treefmt-nix"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795934710,
+        "narHash": "sha256-ErdSJu4IE1IACxGx4WHHp0yt8aa0u20S3wjXbM9KX8w=",
+        "owner": "LoganEvans",
+        "repo": "theta-mutex",
+        "rev": "be65a2e753411b73825512e5d7ee635110cc15de",
+        "type": "github"
+      },
+      "original": {
+        "owner": "LoganEvans",
+        "repo": "theta-mutex",
+        "type": "github"
+      }
+    },
+    "theta-queue": {
+      "inputs": {
+        "flake-utils": [
+          "theta-queue",
+          "theta-utils",
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "theta-queue",
+          "theta-utils",
+          "nixpkgs"
+        ],
+        "theta-utils": [
+          "theta-utils"
+        ],
+        "treefmt-nix": [
+          "theta-queue",
+          "theta-utils",
+          "treefmt-nix"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796075173,
+        "narHash": "sha256-CsVS4PLTFNoPa0qgCclJIw/pHeWqTSzQvFfHDNYwtP4=",
+        "owner": "LoganEvans",
+        "repo": "theta-queue",
+        "rev": "eebd9e56b8e3c3eefdfe7c44cf1edc6966bb2d11",
+        "type": "github"
+      },
+      "original": {
+        "owner": "LoganEvans",
+        "repo": "theta-queue",
+        "type": "github"
+      }
+    },
+    "theta-utils": {
+      "inputs": {
+        "flake-utils": "flake-utils",
+        "nixpkgs": "nixpkgs",
+        "treefmt-nix": "treefmt-nix"
+      },
+      "locked": {
+        "lastModified": 1796217776,
+        "narHash": "sha256-PzSZr3TEgiJaa9qvpqoBvKpeFy6gtffG+/1bf1gmtAo=",
+        "owner": "LoganEvans",
+        "repo": "theta-utils",
+        "rev": "d6b85eca10768e20f165fe5a53f9f7b5c59ebe95",
+        "type": "github"
+      },
+      "original": {
+        "owner": "LoganEvans",
+        "repo": "theta-utils",
+        "type": "github"
+      }
+    },
+    "treefmt-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "theta-utils",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1791885023,
+        "narHash": "sha256-C3alQ2MEt0zVrUSho5NUDo3jmhbff72++bfwoqT9Omo=",
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "rev": "0d6d739a833ba9a9c93034862e4a7b061a062a1c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
