@@ -29,6 +29,10 @@ class FixedThreadPool {
   ~FixedThreadPool();
 
   size_t num_threads() const noexcept { return num_threads_; }
+  const detail::ThreadCriticalSectionSlot& worker_critical_slot(
+      size_t index) const noexcept {
+    return critical_slots_[index];
+  }
   ex::PoolScheduler<FixedThreadPool> scheduler() noexcept {
     return ex::PoolScheduler<FixedThreadPool>{this};
   }

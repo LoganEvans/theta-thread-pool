@@ -6,25 +6,56 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <future>
 #include <latch>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
 #include <system_error>
+#include <theta/arch.hpp>
 #include <thread>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 
+#if THETA_OS_LINUX
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include "theta/thread_pool/detail/decaying_histogram.hpp"
 #include "theta/thread_pool/detail/pi_support.hpp"
+
+namespace alloc_probe {
+inline thread_local size_t heap_allocation_count = 0;
+}  // namespace alloc_probe
+
+#if THETA_ASAN_ENABLED || THETA_TSAN_ENABLED
+extern "C" void __sanitizer_malloc_hook(const volatile void*, size_t) {
+  ++alloc_probe::heap_allocation_count;
+}
+extern "C" void __sanitizer_free_hook(const volatile void*) {}
+#else
+void* operator new(size_t size) {
+  ++alloc_probe::heap_allocation_count;
+  if (void* block = std::malloc(size == 0 ? 1 : size)) return block;
+  throw std::bad_alloc();
+}
+void operator delete(void* block) noexcept { std::free(block); }
+void operator delete(void* block, size_t) noexcept { std::free(block); }
+#endif
 
 namespace {
 
@@ -371,5 +402,211 @@ TEST(CriticalSectionScope, TracksNestedDepthOnWorkerAndCallingThread) {
   ASSERT_TRUE(
       ex::sync_wait(ex::schedule(pool.scheduler()) | ex::then(exercise)));
 }
+
+TEST(FixedThreadPool, ConnectAndStartDoNotAllocate) {
+  Signal signal = Signal::kNone;
+  InlinePool pool{&signal};
+  const ex::PoolScheduler scheduler{&pool};
+
+  const auto before = alloc_probe::heap_allocation_count;
+  auto op = ex::connect(ex::schedule(scheduler), SignalReceiver{&signal});
+  ex::start(op);
+  const auto after = alloc_probe::heap_allocation_count;
+
+  EXPECT_EQ(after - before, 0U);
+  EXPECT_EQ(signal, Signal::kValue);
+}
+
+#if THETA_OS_LINUX
+
+int thread_nice(int32_t tid) {
+  errno = 0;
+  const int value = ::getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+  EXPECT_EQ(errno, 0);
+  return value;
+}
+
+TEST(NiceRequests, RejectsOutOfRangeArguments) {
+  theta::detail::ThreadCriticalSectionSlot slot;
+  const auto tid = theta::detail::current_tid();
+  EXPECT_FALSE(theta::detail::request_worker_nice(slot, 0, 3));
+  EXPECT_FALSE(theta::detail::request_worker_nice(slot, tid, -21));
+  EXPECT_FALSE(theta::detail::request_worker_nice(slot, tid, 20));
+  EXPECT_FALSE(theta::detail::set_worker_nice(0, 3));
+  EXPECT_FALSE(theta::detail::set_worker_nice(tid, 20));
+  EXPECT_EQ(slot.deferred_nice.load(), theta::detail::kNoDeferredNice);
+}
+
+TEST(NiceRequests, DemotionIsDeferredUntilOuterScopeExit) {
+  const bool can_demote = theta::detail::can_reversibly_set_nice(6);
+  std::thread worker([can_demote] {
+    const uint64_t tok = theta::detail::register_worker_pi_thread();
+    const int32_t tid = theta::detail::current_tid();
+    theta::detail::ThreadCriticalSectionSlot slot;
+    slot.bind_thread(tid, tok);
+    const theta::detail::CriticalSectionRegistration registration(slot);
+    const int original = thread_nice(tid);
+    {
+      const theta::CriticalSectionScope outer;
+      {
+        const theta::CriticalSectionScope inner;
+        EXPECT_EQ(slot.depth.load(), 2U);
+      }
+      EXPECT_EQ(slot.depth.load(), 1U);
+      EXPECT_EQ(theta::detail::request_worker_nice(slot, tid, 6, tok),
+                can_demote);
+      EXPECT_EQ(slot.deferred_nice.load(),
+                can_demote ? 6 : theta::detail::kNoDeferredNice);
+      EXPECT_EQ(thread_nice(tid), original);
+    }
+    EXPECT_EQ(slot.deferred_nice.load(), theta::detail::kNoDeferredNice);
+    EXPECT_EQ(thread_nice(tid), can_demote ? 6 : original);
+  });
+  worker.join();
+}
+
+TEST(NiceRequests, PromotionCancelsPendingDeferral) {
+  if (thread_nice(theta::detail::current_tid()) != 0) GTEST_SKIP();
+  const bool can_demote = theta::detail::can_reversibly_set_nice(6);
+  std::thread worker([can_demote] {
+    const uint64_t tok = theta::detail::register_worker_pi_thread();
+    const int32_t tid = theta::detail::current_tid();
+    theta::detail::ThreadCriticalSectionSlot slot;
+    slot.bind_thread(tid, tok);
+    const theta::detail::CriticalSectionRegistration registration(slot);
+    {
+      const theta::CriticalSectionScope scope;
+      if (can_demote) {
+        EXPECT_TRUE(theta::detail::request_worker_nice(slot, tid, 6, tok));
+      } else {
+        slot.deferred_nice.store(6);
+      }
+      EXPECT_EQ(slot.deferred_nice.load(), 6);
+      theta::detail::request_worker_nice(slot, tid, 0, tok);
+      EXPECT_EQ(slot.deferred_nice.load(), theta::detail::kNoDeferredNice);
+    }
+    EXPECT_EQ(slot.deferred_nice.load(), theta::detail::kNoDeferredNice);
+    EXPECT_EQ(thread_nice(tid), 0);
+  });
+  worker.join();
+}
+
+TEST(NiceRequests, FallsBackFromTokenToTidToSetpriority) {
+  std::latch ready(1);
+  std::latch finish(1);
+  int32_t reg_tid = 0;
+  uint64_t reg_tok = 0;
+  std::thread registered([&] {
+    reg_tok = theta::detail::register_worker_pi_thread();
+    reg_tid = theta::detail::current_tid();
+    ready.count_down();
+    finish.wait();
+  });
+  ready.wait();
+
+  const int reg_nice = thread_nice(reg_tid);
+  EXPECT_NE(reg_tok, 0ULL);
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, reg_nice, reg_tok));
+  const uint64_t stale_tok = (uint64_t{999999} << 16) | 1ULL;
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, reg_nice, stale_tok));
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, reg_nice, 0ULL));
+
+  std::latch unreg_ready(1);
+  std::latch unreg_finish(1);
+  int32_t unreg_tid = 0;
+  std::thread unregistered([&] {
+    unreg_tid = theta::detail::current_tid();
+    unreg_ready.count_down();
+    unreg_finish.wait();
+  });
+  unreg_ready.wait();
+  EXPECT_TRUE(
+      theta::detail::set_worker_nice(unreg_tid, thread_nice(unreg_tid), 0ULL));
+
+  unreg_finish.count_down();
+  finish.count_down();
+  unregistered.join();
+  registered.join();
+}
+
+TEST(NiceRequests, RequesterRacingScopeExitNeverChangesNiceInsideScope) {
+  constexpr int kIterations = 2000;
+  theta::detail::ThreadCriticalSectionSlot slot;
+  std::atomic<bool> done{false};
+  std::atomic<unsigned> mid_scope_changes{0};
+  std::latch ready(1);
+  int32_t worker_tid = 0;
+  uint64_t worker_tok = 0;
+
+  std::thread worker([&] {
+    worker_tok = theta::detail::register_worker_pi_thread();
+    worker_tid = theta::detail::current_tid();
+    slot.bind_thread(worker_tid, worker_tok);
+    const theta::detail::CriticalSectionRegistration registration(slot);
+    ready.count_down();
+    while (!done.load(std::memory_order_acquire)) {
+      const theta::CriticalSectionScope scope;
+      const int entry_nice = thread_nice(worker_tid);
+      std::this_thread::yield();
+      if (thread_nice(worker_tid) != entry_nice) {
+        mid_scope_changes.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  ready.wait();
+
+  for (int i = 0; i < kIterations; ++i) {
+    theta::detail::request_worker_nice(slot, worker_tid, 6, worker_tok);
+    theta::detail::request_worker_nice(slot, worker_tid, 0, worker_tok);
+  }
+  done.store(true, std::memory_order_release);
+  worker.join();
+
+  EXPECT_EQ(mid_scope_changes.load(), 0U);
+  EXPECT_EQ(slot.depth.load(), 0U);
+}
+
+TEST(FixedThreadPool, WorkersBindCriticalSectionSlotsAtStartup) {
+  theta::FixedThreadPool pool(2);
+  std::latch both_running(2);
+  std::latch done(2);
+  for (int i = 0; i < 2; ++i) {
+    pool.post([&] {
+      both_running.arrive_and_wait();
+      done.count_down();
+    });
+  }
+  done.wait();
+
+  const auto& first = pool.worker_critical_slot(0);
+  const auto& second = pool.worker_critical_slot(1);
+  EXPECT_GT(first.bound_tid.load(), 0);
+  EXPECT_GT(second.bound_tid.load(), 0);
+  EXPECT_NE(first.bound_pi_token_raw.load(), 0ULL);
+  EXPECT_NE(second.bound_pi_token_raw.load(), 0ULL);
+  EXPECT_NE(first.bound_tid.load(), second.bound_tid.load());
+}
+
+TEST(CurrentTid, RefreshesAfterFork) {
+  const int32_t parent_tid = theta::detail::current_tid();
+  ASSERT_GT(parent_tid, 0);
+  ASSERT_EQ(parent_tid, static_cast<int32_t>(::syscall(SYS_gettid)));
+
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    const int32_t tid = theta::detail::current_tid();
+    const bool ok =
+        tid == static_cast<int32_t>(::syscall(SYS_gettid)) && tid != parent_tid;
+    ::_exit(ok ? 0 : 1);
+  }
+
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  EXPECT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+#endif  // THETA_OS_LINUX
 
 }  // namespace

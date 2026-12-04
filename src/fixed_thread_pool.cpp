@@ -3,14 +3,16 @@
 #include "theta/thread_pool/fixed_thread_pool.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
-#include <concepts>
 #include <cstdint>
+#include <mutex>
 #include <theta/arch.hpp>
+#include <theta/pi_mutex.hpp>
+#include <thread>
 #include <type_traits>
 
 #if THETA_OS_LINUX
-#include <linux/capability.h>
 #include <linux/membarrier.h>
 #include <pthread.h>
 #include <sys/resource.h>
@@ -18,153 +20,55 @@
 #include <unistd.h>
 #endif
 
-#if __has_include(<theta/pi_mutex.hpp>)
-#include <theta/pi_mutex.hpp>
-#endif
-
 namespace theta::detail {
-
-struct MissingPiFunction {};
-
-}  // namespace theta::detail
-
-// Qualified lookup prefers declarations supplied by theta-mutex. The
-// directives give older headers a well-formed result for the same queries.
-namespace theta::this_thread {
-
-namespace pool_pi_defaults {
-
-inline detail::MissingPiFunction critical_section_depth() noexcept {
-  return {};
-}
-
-inline detail::MissingPiFunction enter_critical_section() noexcept {
-  return {};
-}
-
-inline detail::MissingPiFunction leave_critical_section() noexcept {
-  return {};
-}
-
-}  // namespace pool_pi_defaults
-
-using namespace pool_pi_defaults;
-
-}  // namespace theta::this_thread
-
-namespace theta {
-
-namespace pool_pi_defaults {
-
-inline detail::MissingPiFunction set_thread_base_nice(int32_t,
-                                                      int8_t) noexcept {
-  return {};
-}
-
-}  // namespace pool_pi_defaults
-
-using namespace pool_pi_defaults;
-
-namespace detail {
 
 namespace {
 
-struct MutexPiApi {
-  static auto depth() noexcept {
-    return theta::this_thread::critical_section_depth();
-  }
-
-  static auto enter() noexcept {
-    return theta::this_thread::enter_critical_section();
-  }
-
-  static auto leave() noexcept {
-    return theta::this_thread::leave_critical_section();
-  }
-
-  static auto set_nice(int32_t tid, int8_t nice_val) noexcept {
-    return theta::set_thread_base_nice(tid, nice_val);
-  }
-};
-
-template <typename Api>
-concept HasCriticalSections = requires {
-  { Api::depth() } -> std::convertible_to<uint32_t>;
-  Api::enter();
-  Api::leave();
-  requires(!std::same_as<decltype(Api::enter()), MissingPiFunction>);
-  requires(!std::same_as<decltype(Api::leave()), MissingPiFunction>);
-};
-
-template <typename Api>
-uint32_t mutex_depth() noexcept {
-  if constexpr (HasCriticalSections<Api>) {
-    return static_cast<uint32_t>(Api::depth());
-  }
-  return 0;
-}
-
-template <typename Api>
-void mutex_enter() noexcept {
-  if constexpr (HasCriticalSections<Api>) Api::enter();
-}
-
-template <typename Api>
-void mutex_leave() noexcept {
-  if constexpr (HasCriticalSections<Api>) Api::leave();
-}
+// Once true, never reset: scope entry mode and issue_expedited_membarrier()
+// must always agree.
+std::atomic<bool> g_membarrier_active{false};
+std::atomic<uint64_t> g_fork_epoch{1};
 
 #if THETA_OS_LINUX
-template <typename Api>
-concept HasBaseNice = requires(int32_t tid, int8_t nice_val) {
-  Api::set_nice(tid, nice_val);
-  requires(
-      !std::same_as<decltype(Api::set_nice(tid, nice_val)), MissingPiFunction>);
-};
-
-template <typename Api>
-bool change_worker_nice(int32_t tid, int nice_val) noexcept {
-  if constexpr (HasBaseNice<Api>) {
-    using Result = decltype(Api::set_nice(tid, static_cast<int8_t>(nice_val)));
-    if constexpr (std::is_void_v<Result>) {
-      Api::set_nice(tid, static_cast<int8_t>(nice_val));
-      return true;
-    } else if constexpr (std::is_same_v<Result, bool>) {
-      return Api::set_nice(tid, static_cast<int8_t>(nice_val));
-    } else {
-      return Api::set_nice(tid, static_cast<int8_t>(nice_val)) == 0;
-    }
-  } else {
-    return ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
-  }
-}
-
-bool has_sys_nice() noexcept {
-#if defined(SYS_capget)
-  __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
-  __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3]{};
-  if (::syscall(SYS_capget, &header, data) != 0) return false;
-  const unsigned capability = CAP_SYS_NICE;
-  return (data[capability / 32].effective &
-          (uint32_t{1} << (capability % 32))) != 0;
+bool register_private_membarrier() noexcept {
+#if defined(SYS_membarrier)
+  return ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0,
+                   0) == 0;
 #else
   return false;
 #endif
 }
 
-#if defined(SYS_membarrier)
-void register_private_membarrier() noexcept {
-  ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);
+void fork_child_handler() noexcept {
+  g_fork_epoch.fetch_add(1, std::memory_order_acq_rel);
+  register_private_membarrier();
+}
+
+void install_fork_handler() noexcept {
+  static std::once_flag installed;
+  std::call_once(installed, [] {
+    ::pthread_atfork(nullptr, nullptr, &fork_child_handler);
+  });
 }
 #endif
-#endif
+
+struct TidCache {
+  int32_t tid;
+  uint64_t epoch;
+};
 
 }  // namespace
 
 int32_t current_tid() noexcept {
 #if THETA_OS_LINUX && defined(SYS_gettid)
-  thread_local const auto tid = static_cast<int32_t>(::syscall(SYS_gettid));
-  return tid;
+  thread_local TidCache cache{0, 0};
+  const auto epoch = g_fork_epoch.load(std::memory_order_relaxed);
+  if (cache.tid <= 0 || cache.epoch != epoch) {
+    install_fork_handler();
+    cache.epoch = g_fork_epoch.load(std::memory_order_relaxed);
+    cache.tid = static_cast<int32_t>(::syscall(SYS_gettid));
+  }
+  return cache.tid;
 #else
   return 0;
 #endif
@@ -172,22 +76,43 @@ int32_t current_tid() noexcept {
 
 void register_expedited_membarrier() noexcept {
 #if THETA_OS_LINUX && defined(SYS_membarrier)
+  install_fork_handler();
   static std::once_flag registration;
   std::call_once(registration, [] {
-    register_private_membarrier();
-    ::pthread_atfork(nullptr, nullptr, &register_private_membarrier);
+    if (register_private_membarrier() &&
+        ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) ==
+            0) {
+      g_membarrier_active.store(true, std::memory_order_release);
+    }
   });
 #endif
 }
 
+bool membarrier_expedited_active() noexcept {
+  register_expedited_membarrier();
+  return g_membarrier_active.load(std::memory_order_acquire);
+}
+
 void issue_expedited_membarrier() noexcept {
 #if THETA_OS_LINUX && defined(SYS_membarrier)
-  register_expedited_membarrier();
-  if (::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0) {
-    return;
+  if (membarrier_expedited_active()) {
+    if (::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) ==
+        0) {
+      return;
+    }
+    // A forked child may not have re-registered yet; retry once.
+    register_private_membarrier();
+    if (::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) ==
+        0) {
+      return;
+    }
   }
 #endif
   std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+uint64_t register_worker_pi_thread() noexcept {
+  return theta::this_thread::pi_token().raw;
 }
 
 bool can_reversibly_set_nice(int unfavored_nice) noexcept {
@@ -196,40 +121,105 @@ bool can_reversibly_set_nice(int unfavored_nice) noexcept {
   errno = 0;
   const int original_nice = ::getpriority(PRIO_PROCESS, 0);
   if (errno != 0) return false;
+  if (unfavored_nice == original_nice) return true;
 
-  if (unfavored_nice == original_nice || has_sys_nice()) return true;
   const int favored_nice = std::min(original_nice, unfavored_nice);
-  rlimit limit{};
-  return ::getrlimit(RLIMIT_NICE, &limit) == 0 &&
-         limit.rlim_cur >= static_cast<rlim_t>(20 - favored_nice);
+  const int floor_nice = static_cast<int>(theta::min_raisable_nice());
+  return floor_nice <= favored_nice;
 #else
   static_cast<void>(unfavored_nice);
   return false;
 #endif
 }
 
-bool set_worker_nice(int32_t tid, int nice_val) noexcept {
+bool set_worker_nice(int32_t tid, int nice_val,
+                     uint64_t pi_token_raw) noexcept {
 #if THETA_OS_LINUX
   if (tid <= 0 || nice_val < -20 || nice_val > 19) return false;
-  return change_worker_nice<MutexPiApi>(tid, nice_val);
+  if (nice_val > 0 && !can_reversibly_set_nice(nice_val)) return false;
+
+  const auto nice = static_cast<int8_t>(nice_val);
+  if (pi_token_raw != 0ULL &&
+      theta::set_thread_base_nice(theta::PiThreadToken{.raw = pi_token_raw},
+                                  nice)) {
+    return true;
+  }
+  if (theta::set_thread_base_nice(tid, nice)) return true;
+  // Unregistered thread fallback.
+  return ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val) == 0;
 #else
   static_cast<void>(tid);
   static_cast<void>(nice_val);
+  static_cast<void>(pi_token_raw);
   return false;
 #endif
 }
 
-uint32_t current_critical_section_depth() noexcept {
-  return std::max(
-      current_critical_section_slot().depth.load(std::memory_order_relaxed),
-      mutex_depth<MutexPiApi>());
+void flush_deferred_slot_nice(ThreadCriticalSectionSlot& slot) noexcept {
+  for (;;) {
+    const int32_t pending =
+        slot.deferred_nice.exchange(kNoDeferredNice, std::memory_order_acq_rel);
+    if (pending == kNoDeferredNice) return;
+
+    if (slot.depth.load(std::memory_order_acquire) == 0) {
+      const auto token =
+          slot.bound_pi_token_raw.load(std::memory_order_acquire);
+      auto tid = slot.bound_tid.load(std::memory_order_relaxed);
+      if (tid == 0) tid = current_tid();
+      set_worker_nice(tid, pending, token);
+      return;
+    }
+
+    // The worker re-entered a scope; hand the request back to its exit path
+    // unless a newer request already replaced it.
+    int32_t expected = kNoDeferredNice;
+    if (!slot.deferred_nice.compare_exchange_strong(
+            expected, pending, std::memory_order_acq_rel)) {
+      return;
+    }
+    if (slot.depth.load(std::memory_order_seq_cst) != 0) return;
+  }
 }
 
-void enter_mutex_critical_section() noexcept { mutex_enter<MutexPiApi>(); }
+bool request_worker_nice(ThreadCriticalSectionSlot& slot, int32_t tid,
+                         int nice_val, uint64_t pi_token_raw) noexcept {
+  if (tid <= 0 || nice_val < -20 || nice_val > 19) return false;
 
-void leave_mutex_critical_section() noexcept { mutex_leave<MutexPiApi>(); }
+  if (nice_val <= 0) {
+    slot.deferred_nice.store(kNoDeferredNice, std::memory_order_release);
+    return set_worker_nice(tid, nice_val, pi_token_raw);
+  }
 
-}  // namespace detail
+  if (!can_reversibly_set_nice(nice_val)) return false;
+  slot.deferred_nice.store(nice_val, std::memory_order_seq_cst);
+  issue_expedited_membarrier();
+  if (slot.depth.load(std::memory_order_acquire) == 0) {
+    int32_t expected = nice_val;
+    if (slot.deferred_nice.compare_exchange_strong(expected, kNoDeferredNice,
+                                                   std::memory_order_acq_rel)) {
+      return set_worker_nice(tid, nice_val, pi_token_raw);
+    }
+    return true;
+  }
+  // Inside a scope: the outermost ~CriticalSectionScope flushes it.
+  return true;
+}
+
+uint32_t current_critical_section_depth() noexcept {
+  return current_critical_section_slot().depth.load(std::memory_order_relaxed);
+}
+
+void enter_mutex_critical_section() noexcept {
+  theta::this_thread::enter_critical_section();
+}
+
+void leave_mutex_critical_section() noexcept {
+  theta::this_thread::leave_critical_section();
+}
+
+}  // namespace theta::detail
+
+namespace theta {
 
 namespace {
 
@@ -304,6 +294,7 @@ void FixedThreadPool::enqueue_task(TaskNode* node) noexcept {
     published = push_task(queue, node);
   } catch (...) {
     // Admission still owns the node when queue allocation fails.
+    published = false;
   }
   if (!published) {
     node->execute(node, TaskRunMode::kShutdownStop);
@@ -424,8 +415,11 @@ TaskNode* FixedThreadPool::wait_for_task(bool overflow) noexcept {
 
 void FixedThreadPool::run_worker(size_t index, bool overflow) noexcept {
   detail::ThreadCriticalSectionSlot overflow_slot;
-  const detail::CriticalSectionRegistration registration(
-      overflow ? overflow_slot : critical_slots_[index]);
+  auto& slot = overflow ? overflow_slot : critical_slots_[index];
+  const detail::CriticalSectionRegistration registration(slot);
+  const uint64_t pi_tok = detail::register_worker_pi_thread();
+  slot.bind_thread(detail::current_tid(), pi_tok);
+
   WaitHook hook{this, overflow};
   const auto worker_index = static_cast<uint32_t>(
       std::min<size_t>(index, std::numeric_limits<uint32_t>::max()));
