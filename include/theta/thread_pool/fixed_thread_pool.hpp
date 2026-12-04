@@ -68,6 +68,7 @@ class FixedThreadPool {
     struct WaitHook {
       State* state;
       bool overflow;
+      size_t sync_wait_depth{0};
     };
 
     static constexpr size_t kDraining =
@@ -79,6 +80,8 @@ class FixedThreadPool {
 
     static void sync_wait_enter(void* context) noexcept;
     static void sync_wait_exit(void* context) noexcept;
+    static bool emergency_drive_step(void* context) noexcept;
+    static void enqueue_on_pool(const void* pool, TaskNode* node) noexcept;
 
     bool admit(bool internal) noexcept;
     bool drained() const noexcept;
@@ -94,7 +97,9 @@ class FixedThreadPool {
     TaskNode* pop_fallback_locked(bool continuation) noexcept;
     TaskNode* try_pop_fallback(bool continuation,
                                bool wake_mutex_held) noexcept;
-    TaskNode* try_take_task(bool wake_mutex_held) noexcept;
+    TaskNode* try_take_continuation(bool wake_mutex_held) noexcept;
+    TaskNode* try_take_external(bool wake_mutex_held) noexcept;
+    TaskNode* try_take_task(bool overflow, bool wake_mutex_held) noexcept;
     TaskNode* wait_for_task(bool overflow) noexcept;
     void run_worker(size_t index, bool overflow) noexcept;
 
@@ -104,10 +109,14 @@ class FixedThreadPool {
     UMPMCQueue<TaskNode*> continuation_queue;
     // The count covers work from admission through the end of its callback.
     std::atomic<size_t> work_state{0};
-    std::atomic<size_t> pending_tasks{0};
+    std::atomic<size_t> pending_ext{0};
+    std::atomic<size_t> pending_cont{0};
     std::atomic<size_t> parked_workers{0};
+    std::atomic<size_t> busy_workers{0};
+    std::atomic<size_t> busy_primary{0};
     std::atomic<size_t> blocked_in_sync_wait{0};
-    std::atomic<size_t> blocked_primary{0};
+    std::atomic<size_t> overflow_count{0};
+    std::atomic<bool> overflow_spawn_failed{false};
     std::atomic<size_t> ext_fallback_count{0};
     std::atomic<size_t> cont_fallback_count{0};
     theta::Mutex wake_mutex;
@@ -116,7 +125,6 @@ class FixedThreadPool {
     TaskNode* ext_fallback_tail{nullptr};
     TaskNode* cont_fallback_head{nullptr};
     TaskNode* cont_fallback_tail{nullptr};
-    size_t overflow_count{0};
     bool retired_on_worker{false};
     std::mutex join_mutex;
     std::condition_variable join_cv;

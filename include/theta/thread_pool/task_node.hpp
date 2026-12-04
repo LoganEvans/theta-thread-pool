@@ -164,6 +164,9 @@ struct WorkerThreadContext {
   void* hook_ctx{nullptr};
   void (*on_sync_wait_enter)(void*) noexcept {nullptr};
   void (*on_sync_wait_exit)(void*) noexcept {nullptr};
+  bool (*emergency_drive_step)(void*) noexcept {nullptr};
+  size_t pool_concurrency{0};
+  void (*enqueue_on_pool)(const void*, TaskNode*) noexcept {nullptr};
 };
 
 inline thread_local WorkerThreadContext worker_thread_context;
@@ -1316,7 +1319,15 @@ auto sync_wait(Sender&& sender, std::stop_token token = {}) {
     context.on_sync_wait_enter(context.hook_ctx);
     lock.lock();
   }
-  while (!state.done) theta::detail::wait_with_lock(state.cv, lock);
+  while (!state.done) {
+    if (context.emergency_drive_step != nullptr) {
+      lock.unlock();
+      const bool stepped = context.emergency_drive_step(context.hook_ctx);
+      lock.lock();
+      if (state.done || stepped) continue;
+    }
+    theta::detail::wait_with_lock(state.cv, lock);
+  }
   lock.unlock();
   if (use_hook && context.on_sync_wait_exit != nullptr) {
     context.on_sync_wait_exit(context.hook_ctx);

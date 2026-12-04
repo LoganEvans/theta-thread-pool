@@ -826,4 +826,71 @@ TEST(FixedThreadPoolTest,
   EXPECT_TRUE(saw_finished[1].load(std::memory_order_acquire));
 }
 
+TEST(FixedThreadPoolTest,
+     OverflowHelpersIsolateExternalTasksAcrossNestedWaits) {
+  theta::FixedThreadPool pool(1);
+  std::latch t1_started(1);
+  std::latch e2_posted(1);
+  std::atomic<bool> t1_completed{false};
+  std::atomic<bool> e2_ran_during_t1{false};
+  std::atomic<bool> e2_ran{false};
+  std::atomic<int> nested_sum{0};
+
+  pool.post([&] {
+    const auto& ctx = theta::detail::current_worker_context();
+    EXPECT_EQ(ctx.pool_concurrency, 1U);
+    EXPECT_NE(ctx.enqueue_on_pool, nullptr);
+    t1_started.count_down();
+    e2_posted.wait();
+    const auto outer = ex::sync_wait(ex::starts_on(
+        pool.scheduler(), ex::just() | ex::then([&] {
+                            const auto first = ex::sync_wait(
+                                ex::starts_on(pool.scheduler(), ex::just(17)));
+                            const auto second = ex::sync_wait(
+                                ex::starts_on(pool.scheduler(), ex::just(25)));
+                            return first.value_or(-100) + second.value_or(-100);
+                          })));
+    nested_sum.store(outer.value_or(-1), std::memory_order_release);
+    t1_completed.store(true, std::memory_order_release);
+  });
+
+  t1_started.wait();
+  pool.post([&] {
+    if (!t1_completed.load(std::memory_order_acquire)) {
+      e2_ran_during_t1.store(true, std::memory_order_release);
+    }
+    e2_ran.store(true, std::memory_order_release);
+  });
+  e2_posted.count_down();
+
+  pool.join();
+  EXPECT_EQ(nested_sum.load(std::memory_order_acquire), 42);
+  EXPECT_FALSE(e2_ran_during_t1.load(std::memory_order_acquire));
+  EXPECT_TRUE(e2_ran.load(std::memory_order_acquire));
+}
+
+TEST(FixedThreadPoolTest, OverflowSpawnFailureRecoversViaEmergencyDriveStep) {
+  const std::array<theta::detail::FixedPoolFaultConfig, 2> configs{
+      theta::detail::FixedPoolFaultConfig{.fail_overflow_alloc = true},
+      theta::detail::FixedPoolFaultConfig{.fail_overflow_thread = true},
+  };
+  for (const auto config : configs) {
+    const ScopedFixedPoolFaults faults(config);
+    theta::FixedThreadPool pool(1);
+    std::atomic<int> result{0};
+    pool.post([&] {
+      const auto outer = ex::sync_wait(ex::starts_on(
+          pool.scheduler(), ex::just() | ex::then([&] {
+                              const auto inner = ex::sync_wait(ex::starts_on(
+                                  pool.scheduler(),
+                                  ex::then(ex::just(), [] { return 99; })));
+                              return inner.value_or(-1);
+                            })));
+      result.store(outer.value_or(-1), std::memory_order_release);
+    });
+    pool.join();
+    EXPECT_EQ(result.load(std::memory_order_acquire), 99);
+  }
+}
+
 }  // namespace
