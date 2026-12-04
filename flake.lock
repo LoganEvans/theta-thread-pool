@@ -89,11 +89,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795934710,
-        "narHash": "sha256-ErdSJu4IE1IACxGx4WHHp0yt8aa0u20S3wjXbM9KX8w=",
+        "lastModified": 1796320936,
+        "narHash": "sha256-n0jPkImuBLHA2f1BRnh+TEeEK6RyhrYo1FbBKxZIoqE=",
         "owner": "LoganEvans",
         "repo": "theta-mutex",
-        "rev": "be65a2e753411b73825512e5d7ee635110cc15de",
+        "rev": "0cb725a54d2f461ebc4c3eba83b95b0576e9f797",
         "type": "github"
       },
       "original": {
