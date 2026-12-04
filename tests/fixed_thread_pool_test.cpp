@@ -710,4 +710,75 @@ TEST(CurrentTid, RefreshesAfterFork) {
 
 #endif  // THETA_OS_LINUX
 
+class ScopedFixedPoolFaults {
+ public:
+  explicit ScopedFixedPoolFaults(
+      theta::detail::FixedPoolFaultConfig config) noexcept
+      : previous_(theta::detail::fixed_pool_faults_for_test()) {
+    theta::detail::set_fixed_pool_faults_for_test(config);
+  }
+
+  ScopedFixedPoolFaults(const ScopedFixedPoolFaults&) = delete;
+  ScopedFixedPoolFaults& operator=(const ScopedFixedPoolFaults&) = delete;
+
+  ~ScopedFixedPoolFaults() {
+    theta::detail::set_fixed_pool_faults_for_test(previous_);
+  }
+
+ private:
+  theta::detail::FixedPoolFaultConfig previous_;
+};
+
+TEST(FixedThreadPoolTest, QueuePushOomFallsBackWithoutDroppingTasks) {
+  const ScopedFixedPoolFaults faults({.fail_queue_push = true});
+  theta::FixedThreadPool pool(4);
+
+  constexpr size_t kPostedTasks = 200;
+  std::atomic<size_t> count{0};
+  for (size_t i = 0; i < kPostedTasks; ++i) {
+    pool.post([&] { count.fetch_add(1, std::memory_order_relaxed); });
+  }
+
+  auto pipeline = ex::starts_on(pool.scheduler(), ex::just(21)) |
+                  ex::continues_on(pool.scheduler()) |
+                  ex::then([](int value) { return value * 2; });
+  EXPECT_EQ(ex::sync_wait(std::move(pipeline)), std::optional{42});
+
+  pool.join();
+  EXPECT_EQ(count.load(), kPostedTasks);
+}
+
+TEST(FixedThreadPoolTest, WorkerCallbackJoinAndSelfDestruction) {
+  auto pool = std::make_shared<theta::FixedThreadPool>(3);
+  constexpr size_t kSiblingTasks = 16;
+  std::atomic<size_t> siblings_done{0};
+  std::latch trigger_ready(1);
+  std::latch owner_released(1);
+  std::latch callback_finished(1);
+  std::atomic<bool> finished_after_reset{false};
+
+  for (size_t i = 0; i < kSiblingTasks; ++i) {
+    pool->post([&] { siblings_done.fetch_add(1, std::memory_order_relaxed); });
+  }
+
+  pool->post([pool, &trigger_ready, &owner_released, &callback_finished,
+              &finished_after_reset]() mutable {
+    trigger_ready.count_down();
+    owner_released.wait();
+    pool->join();
+    pool.reset();
+    finished_after_reset.store(true, std::memory_order_release);
+    callback_finished.count_down();
+  });
+
+  trigger_ready.wait();
+  pool.reset();
+  owner_released.count_down();
+  callback_finished.wait();
+  theta::detail::reap_retired_worker_threads();
+
+  EXPECT_TRUE(finished_after_reset.load(std::memory_order_acquire));
+  EXPECT_EQ(siblings_done.load(std::memory_order_relaxed), kSiblingTasks);
+}
+
 }  // namespace

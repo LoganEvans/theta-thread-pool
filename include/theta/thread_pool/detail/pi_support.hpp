@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <thread>
+#include <vector>
 
 namespace theta::detail {
 
@@ -65,6 +67,8 @@ void flush_deferred_slot_nice(ThreadCriticalSectionSlot& slot) noexcept;
 uint32_t current_critical_section_depth() noexcept;
 void enter_mutex_critical_section() noexcept;
 void leave_mutex_critical_section() noexcept;
+void retire_worker_threads(std::vector<std::thread>& threads) noexcept;
+void reap_retired_worker_threads() noexcept;
 
 }  // namespace theta::detail
 

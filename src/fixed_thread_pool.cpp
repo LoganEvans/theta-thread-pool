@@ -5,12 +5,18 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <theta/arch.hpp>
 #include <theta/pi_mutex.hpp>
 #include <thread>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #if THETA_OS_LINUX
 #include <linux/membarrier.h>
@@ -28,6 +34,67 @@ namespace {
 // must always agree.
 std::atomic<bool> g_membarrier_active{false};
 std::atomic<uint64_t> g_fork_epoch{1};
+std::atomic<uint8_t> g_fixed_pool_fault_bits{0};
+
+constexpr uint8_t kFaultFailQueuePush = uint8_t{1} << 0;
+constexpr uint8_t kFaultFailOverflowAlloc = uint8_t{1} << 1;
+constexpr uint8_t kFaultFailOverflowThread = uint8_t{1} << 2;
+
+class RetiredThreadReaper {
+ public:
+  ~RetiredThreadReaper() { reap(); }
+
+  void retire(std::vector<std::thread>& threads) noexcept {
+    const std::lock_guard lock(mutex_);
+    for (auto& thread : threads) {
+      if (!thread.joinable()) continue;
+      try {
+        retired_.push_back(std::move(thread));
+      } catch (const std::exception&) {
+        if (thread.get_id() != std::this_thread::get_id()) {
+          thread.join();
+        }
+      }
+    }
+    threads.clear();
+  }
+
+  void reap() noexcept {
+    const auto self = std::this_thread::get_id();
+    for (;;) {
+      std::thread next;
+      {
+        const std::lock_guard lock(mutex_);
+        size_t i = 0;
+        while (i < retired_.size()) {
+          if (!retired_[i].joinable()) {
+            retired_[i] = std::move(retired_.back());
+            retired_.pop_back();
+            continue;
+          }
+          if (retired_[i].get_id() != self) {
+            next = std::move(retired_[i]);
+            retired_[i] = std::move(retired_.back());
+            retired_.pop_back();
+            break;
+          }
+          ++i;
+        }
+      }
+      if (!next.joinable()) return;
+      next.join();
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<std::thread> retired_;
+};
+
+RetiredThreadReaper& retired_thread_reaper() noexcept {
+  static RetiredThreadReaper reaper;
+  return reaper;
+}
 
 #if THETA_OS_LINUX
 bool register_private_membarrier() noexcept {
@@ -219,6 +286,29 @@ void leave_mutex_critical_section() noexcept {
   theta::this_thread::leave_critical_section();
 }
 
+void retire_worker_threads(std::vector<std::thread>& threads) noexcept {
+  retired_thread_reaper().retire(threads);
+}
+
+void reap_retired_worker_threads() noexcept { retired_thread_reaper().reap(); }
+
+void set_fixed_pool_faults_for_test(FixedPoolFaultConfig config) noexcept {
+  uint8_t bits = 0;
+  if (config.fail_queue_push) bits |= kFaultFailQueuePush;
+  if (config.fail_overflow_alloc) bits |= kFaultFailOverflowAlloc;
+  if (config.fail_overflow_thread) bits |= kFaultFailOverflowThread;
+  g_fixed_pool_fault_bits.store(bits, std::memory_order_release);
+}
+
+FixedPoolFaultConfig fixed_pool_faults_for_test() noexcept {
+  const uint8_t bits = g_fixed_pool_fault_bits.load(std::memory_order_acquire);
+  return FixedPoolFaultConfig{
+      .fail_queue_push = (bits & kFaultFailQueuePush) != 0,
+      .fail_overflow_alloc = (bits & kFaultFailOverflowAlloc) != 0,
+      .fail_overflow_thread = (bits & kFaultFailOverflowThread) != 0,
+  };
+}
+
 }  // namespace theta::detail
 
 namespace theta {
@@ -254,14 +344,19 @@ TaskNode* pop_task(Queue& queue) noexcept {
 
 }  // namespace
 
-FixedThreadPool::FixedThreadPool(size_t num_threads)
-    : num_threads_(std::max<size_t>(1, num_threads)),
-      critical_slots_(
-          std::make_unique<detail::ThreadCriticalSectionSlot[]>(num_threads_)) {
-  workers_.reserve(num_threads_);
+FixedThreadPool::State::State(size_t threads)
+    : num_threads(threads),
+      critical_slots(
+          std::make_unique<detail::ThreadCriticalSectionSlot[]>(threads)) {}
+
+FixedThreadPool::FixedThreadPool(size_t num_threads) {
+  detail::reap_retired_worker_threads();
+  state_ = std::make_shared<State>(std::max<size_t>(1, num_threads));
+  state_->workers.reserve(state_->num_threads);
   try {
-    for (size_t i = 0; i < num_threads_; ++i) {
-      workers_.emplace_back([this, i] { run_worker(i, false); });
+    for (size_t i = 0; i < state_->num_threads; ++i) {
+      state_->workers.emplace_back(
+          [state = state_, i] { state->run_worker(i, false); });
     }
   } catch (...) {
     request_stop();
@@ -270,20 +365,38 @@ FixedThreadPool::FixedThreadPool(size_t num_threads)
   }
 }
 
-FixedThreadPool::~FixedThreadPool() { join(); }
+FixedThreadPool::~FixedThreadPool() {
+  if (!state_) return;
+  if (detail::is_in_pool(state_.get())) {
+    state_->retire_on_worker();
+    return;
+  }
+  join();
+}
 
-bool FixedThreadPool::admit(bool internal) noexcept {
-  auto state = work_state_.load(std::memory_order_relaxed);
+void FixedThreadPool::enqueue_task(TaskNode* node) noexcept {
+  state_->enqueue_task(node);
+}
+
+void FixedThreadPool::request_stop() noexcept { state_->request_stop(); }
+
+void FixedThreadPool::join() noexcept {
+  const auto state = state_;
+  state->join();
+}
+
+bool FixedThreadPool::State::admit(bool internal) noexcept {
+  auto state = work_state.load(std::memory_order_relaxed);
   do {
     if ((state & kStopping) != 0 || ((state & kDraining) != 0 && !internal) ||
         (state & kWorkMask) == kWorkMask) {
       return false;
     }
-  } while (!work_state_.compare_exchange_weak(state, state + 1));
+  } while (!work_state.compare_exchange_weak(state, state + 1));
   return true;
 }
 
-void FixedThreadPool::enqueue_task(TaskNode* node) noexcept {
+void FixedThreadPool::State::enqueue_task(TaskNode* node) noexcept {
   const bool internal = detail::is_in_pool(this);
   if (!admit(internal)) {
     node->execute(node, TaskRunMode::kShutdownStop);
@@ -291,108 +404,216 @@ void FixedThreadPool::enqueue_task(TaskNode* node) noexcept {
   }
 
   bool published = false;
-  try {
-    auto& queue = internal ? continuation_queue_ : external_queue_;
-    published = push_task(queue, node);
-  } catch (...) {
-    // Admission still owns the node when queue allocation fails.
-    published = false;
+  if (!detail::fixed_pool_faults_for_test().fail_queue_push) {
+    try {
+      auto& queue = internal ? continuation_queue : external_queue;
+      published = push_task(queue, node);
+    } catch (...) {
+      // Queue allocation failed; fall back to the intrusive FIFO.
+      published = false;
+    }
   }
   if (!published) {
-    node->execute(node, TaskRunMode::kShutdownStop);
-    finish_task();
+    const std::lock_guard lock(wake_mutex);
+    node->next = nullptr;
+    if (internal) {
+      if (cont_fallback_tail != nullptr) {
+        cont_fallback_tail->next = node;
+      } else {
+        cont_fallback_head = node;
+      }
+      cont_fallback_tail = node;
+      cont_fallback_count.fetch_add(1, std::memory_order_release);
+    } else {
+      if (ext_fallback_tail != nullptr) {
+        ext_fallback_tail->next = node;
+      } else {
+        ext_fallback_head = node;
+      }
+      ext_fallback_tail = node;
+      ext_fallback_count.fetch_add(1, std::memory_order_release);
+    }
+    pending_tasks.fetch_add(1, std::memory_order_release);
+    notify_work_locked();
     return;
   }
 
-  pending_tasks_.fetch_add(1);
+  pending_tasks.fetch_add(1);
   notify_work();
 }
 
-void FixedThreadPool::notify_work() noexcept {
+void FixedThreadPool::State::notify_work() noexcept {
   // Pair publication and this check with the waiter's parked increment
   // and subsequent work check. The mutex closes the window before wait().
-  if (parked_workers_.load() == 0 && blocked_in_sync_wait_.load() == 0) return;
-  const std::lock_guard lock(wake_mutex_);
-  spawn_overflow_if_needed();
-  if (overflow_workers_.empty() && (work_state_.load() & kDraining) == 0) {
-    wake_cv_.notify_one();
+  if (parked_workers.load() == 0 && blocked_in_sync_wait.load() == 0) return;
+  const std::lock_guard lock(wake_mutex);
+  notify_work_locked();
+}
+
+void FixedThreadPool::State::notify_work_locked() noexcept {
+  spawn_overflow_if_needed_locked();
+  if (overflow_count == 0 && (work_state.load() & kDraining) == 0) {
+    wake_cv.notify_one();
   } else {
-    wake_cv_.notify_all();
+    wake_cv.notify_all();
   }
 }
 
-bool FixedThreadPool::drained() const noexcept {
-  const auto state = work_state_.load();
+bool FixedThreadPool::State::drained() const noexcept {
+  const auto state = work_state.load();
   return (state & kDraining) != 0 && (state & kWorkMask) == 0;
 }
 
-void FixedThreadPool::finish_task() noexcept {
-  const auto state = work_state_.fetch_sub(1);
+void FixedThreadPool::State::finish_task() noexcept {
+  const auto state = work_state.fetch_sub(1);
   if ((state & kDraining) != 0 && (state & kWorkMask) == 1) notify_work();
 }
 
-void FixedThreadPool::request_stop() noexcept {
-  work_state_.fetch_or(kDraining | kStopping);
+void FixedThreadPool::State::request_stop() noexcept {
+  work_state.fetch_or(kDraining | kStopping);
   notify_work();
 }
 
-void FixedThreadPool::join() noexcept {
-  work_state_.fetch_or(kDraining);
+void FixedThreadPool::State::join() noexcept {
+  work_state.fetch_or(kDraining);
   notify_work();
   if (detail::is_in_pool(this)) return;
 
-  const std::lock_guard lock(join_mutex_);
-  for (auto& worker : workers_) {
+  std::unique_lock lock(join_mutex);
+  if (joined) return;
+  if (joining) {
+    join_cv.wait(lock, [this] { return joined; });
+    return;
+  }
+  joining = true;
+  std::vector<std::thread> primary = std::move(workers);
+  lock.unlock();
+
+  for (auto& worker : primary) {
     if (worker.joinable()) worker.join();
   }
   // Primary workers exit only after the admitted work count reaches zero.
   // No worker can enter sync_wait and create a helper after that point.
-  for (auto& worker : overflow_workers_) {
+  std::vector<std::thread> overflow;
+  {
+    const std::lock_guard wake_lock(wake_mutex);
+    overflow = std::move(overflow_workers);
+  }
+  for (auto& worker : overflow) {
     if (worker.joinable()) worker.join();
   }
+
+  lock.lock();
+  joined = true;
+  join_cv.notify_all();
 }
 
-void FixedThreadPool::sync_wait_enter(void* context) noexcept {
+void FixedThreadPool::State::retire_on_worker() noexcept {
+  work_state.fetch_or(kDraining);
+  notify_work();
+
+  std::vector<std::thread> primary;
+  std::vector<std::thread> overflow;
+  {
+    const std::lock_guard join_lock(join_mutex);
+    const std::lock_guard wake_lock(wake_mutex);
+    retired_on_worker = true;
+    primary = std::move(workers);
+    overflow = std::move(overflow_workers);
+    joined = true;
+    join_cv.notify_all();
+  }
+  detail::retire_worker_threads(primary);
+  detail::retire_worker_threads(overflow);
+}
+
+void FixedThreadPool::State::sync_wait_enter(void* context) noexcept {
   const auto& hook = *static_cast<const WaitHook*>(context);
-  auto& pool = *hook.pool;
-  const std::lock_guard lock(pool.wake_mutex_);
-  pool.blocked_in_sync_wait_.fetch_add(1);
-  if (!hook.overflow) pool.blocked_primary_.fetch_add(1);
-  pool.spawn_overflow_if_needed();
-  pool.wake_cv_.notify_all();
+  auto& state = *hook.state;
+  const std::lock_guard lock(state.wake_mutex);
+  state.blocked_in_sync_wait.fetch_add(1);
+  if (!hook.overflow) state.blocked_primary.fetch_add(1);
+  state.spawn_overflow_if_needed_locked();
+  state.wake_cv.notify_all();
 }
 
-void FixedThreadPool::sync_wait_exit(void* context) noexcept {
+void FixedThreadPool::State::sync_wait_exit(void* context) noexcept {
   const auto& hook = *static_cast<const WaitHook*>(context);
-  auto& pool = *hook.pool;
-  const std::lock_guard lock(pool.wake_mutex_);
-  if (!hook.overflow) pool.blocked_primary_.fetch_sub(1);
-  pool.blocked_in_sync_wait_.fetch_sub(1);
+  auto& state = *hook.state;
+  const std::lock_guard lock(state.wake_mutex);
+  if (!hook.overflow) state.blocked_primary.fetch_sub(1);
+  state.blocked_in_sync_wait.fetch_sub(1);
 }
 
-void FixedThreadPool::spawn_overflow_if_needed() {
-  const auto blocked = blocked_in_sync_wait_.load();
-  const auto helpers = overflow_workers_.size();
-  if (blocked >= num_threads_ && blocked - num_threads_ == helpers &&
-      pending_tasks_.load() != 0) {
-    const auto index = num_threads_ + helpers;
-    overflow_workers_.emplace_back([this, index] { run_worker(index, true); });
+void FixedThreadPool::State::spawn_overflow_if_needed_locked() noexcept {
+  const auto blocked = blocked_in_sync_wait.load();
+  if (blocked < num_threads || blocked - num_threads != overflow_count ||
+      pending_tasks.load() == 0) {
+    return;
+  }
+  const auto faults = detail::fixed_pool_faults_for_test();
+  if (faults.fail_overflow_alloc || faults.fail_overflow_thread) return;
+
+  const auto index = num_threads + overflow_count;
+  try {
+    if (retired_on_worker) {
+      std::vector<std::thread> late;
+      late.reserve(1);
+      late.emplace_back([state = shared_from_this(), index] {
+        state->run_worker(index, true);
+      });
+      ++overflow_count;
+      detail::retire_worker_threads(late);
+    } else {
+      overflow_workers.reserve(overflow_workers.size() + 1);
+      overflow_workers.emplace_back([state = shared_from_this(), index] {
+        state->run_worker(index, true);
+      });
+      ++overflow_count;
+    }
+  } catch (const std::exception&) {
+    return;
   }
 }
 
-bool FixedThreadPool::can_take_work(bool overflow) const noexcept {
-  return !overflow || blocked_primary_.load() == num_threads_;
+bool FixedThreadPool::State::can_take_work(bool overflow) const noexcept {
+  return !overflow || blocked_primary.load() == num_threads;
 }
 
-TaskNode* FixedThreadPool::try_take_task() noexcept {
-  auto pending = pending_tasks_.load();
+TaskNode* FixedThreadPool::State::pop_fallback_locked(
+    bool continuation) noexcept {
+  TaskNode*& head = continuation ? cont_fallback_head : ext_fallback_head;
+  TaskNode*& tail = continuation ? cont_fallback_tail : ext_fallback_tail;
+  if (head == nullptr) return nullptr;
+  TaskNode* const node = head;
+  head = node->next;
+  if (head == nullptr) tail = nullptr;
+  node->next = nullptr;
+  auto& count = continuation ? cont_fallback_count : ext_fallback_count;
+  count.fetch_sub(1, std::memory_order_release);
+  return node;
+}
+
+TaskNode* FixedThreadPool::State::try_pop_fallback(
+    bool continuation, bool wake_mutex_held) noexcept {
+  const auto& count = continuation ? cont_fallback_count : ext_fallback_count;
+  if (count.load(std::memory_order_acquire) == 0) return nullptr;
+  if (wake_mutex_held) return pop_fallback_locked(continuation);
+  const std::lock_guard lock(wake_mutex);
+  return pop_fallback_locked(continuation);
+}
+
+TaskNode* FixedThreadPool::State::try_take_task(bool wake_mutex_held) noexcept {
+  auto pending = pending_tasks.load();
   while (pending != 0) {
-    if (pending_tasks_.compare_exchange_weak(pending, pending - 1)) {
+    if (pending_tasks.compare_exchange_weak(pending, pending - 1)) {
       // Each credit represents a completed publication. A consumer may
       // encounter a producer still publishing an earlier queue entry.
       for (;;) {
-        if (auto* node = pop_task(continuation_queue_)) return node;
-        if (auto* node = pop_task(external_queue_)) return node;
+        if (auto* node = pop_task(continuation_queue)) return node;
+        if (auto* node = try_pop_fallback(true, wake_mutex_held)) return node;
+        if (auto* node = pop_task(external_queue)) return node;
+        if (auto* node = try_pop_fallback(false, wake_mutex_held)) return node;
         std::this_thread::yield();
       }
     }
@@ -400,24 +621,24 @@ TaskNode* FixedThreadPool::try_take_task() noexcept {
   return nullptr;
 }
 
-TaskNode* FixedThreadPool::wait_for_task(bool overflow) noexcept {
-  std::unique_lock lock(wake_mutex_);
-  parked_workers_.fetch_add(1);
+TaskNode* FixedThreadPool::State::wait_for_task(bool overflow) noexcept {
+  std::unique_lock lock(wake_mutex);
+  parked_workers.fetch_add(1);
   TaskNode* node = nullptr;
   while (!drained()) {
     if (can_take_work(overflow)) {
-      node = try_take_task();
+      node = try_take_task(true);
       if (node != nullptr) break;
     }
-    detail::wait_with_lock(wake_cv_, lock);
+    detail::wait_with_lock(wake_cv, lock);
   }
-  parked_workers_.fetch_sub(1);
+  parked_workers.fetch_sub(1);
   return node;
 }
 
-void FixedThreadPool::run_worker(size_t index, bool overflow) noexcept {
+void FixedThreadPool::State::run_worker(size_t index, bool overflow) noexcept {
   detail::ThreadCriticalSectionSlot overflow_slot;
-  auto& slot = overflow ? overflow_slot : critical_slots_[index];
+  auto& slot = overflow ? overflow_slot : critical_slots[index];
   const detail::CriticalSectionRegistration registration(slot);
   const uint64_t pi_tok = detail::register_worker_pi_thread();
   slot.bind_thread(detail::current_tid(), pi_tok);
@@ -429,11 +650,11 @@ void FixedThreadPool::run_worker(size_t index, bool overflow) noexcept {
       {this, worker_index, &hook, &sync_wait_enter, &sync_wait_exit});
 
   for (;;) {
-    auto* node = can_take_work(overflow) ? try_take_task() : nullptr;
+    auto* node = can_take_work(overflow) ? try_take_task(false) : nullptr;
     if (node == nullptr) node = wait_for_task(overflow);
     if (node == nullptr) return;
 
-    const auto mode = (work_state_.load() & kStopping) != 0
+    const auto mode = (work_state.load() & kStopping) != 0
                           ? TaskRunMode::kShutdownStop
                           : TaskRunMode::kExecute;
     node->execute(node, mode);
