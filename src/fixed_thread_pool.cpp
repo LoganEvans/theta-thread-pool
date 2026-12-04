@@ -44,42 +44,56 @@ class RetiredThreadReaper {
  public:
   ~RetiredThreadReaper() { reap(); }
 
-  void retire(std::vector<std::thread>& threads) noexcept {
+  void retire(std::unique_ptr<RetiredThreadBatch> batch) noexcept {
+    if (!batch || batch->threads.empty()) return;
     const std::lock_guard lock(mutex_);
-    for (auto& thread : threads) {
-      if (!thread.joinable()) continue;
-      try {
-        retired_.push_back(std::move(thread));
-      } catch (const std::exception&) {
-        if (thread.get_id() != std::this_thread::get_id()) {
-          thread.join();
-        }
-      }
-    }
-    threads.clear();
+    batch->next = head_;
+    head_ = batch.release();
   }
 
   void reap() noexcept {
     const auto self = std::this_thread::get_id();
     for (;;) {
       std::thread next;
+      RetiredThreadBatch* empty_head = nullptr;
       {
         const std::lock_guard lock(mutex_);
-        size_t i = 0;
-        while (i < retired_.size()) {
-          if (!retired_[i].joinable()) {
-            retired_[i] = std::move(retired_.back());
-            retired_.pop_back();
-            continue;
+        RetiredThreadBatch** link = &head_;
+        while (*link != nullptr) {
+          RetiredThreadBatch* batch = *link;
+          size_t i = 0;
+          while (i < batch->threads.size()) {
+            if (!batch->threads[i].joinable()) {
+              if (i + 1 < batch->threads.size()) {
+                batch->threads[i] = std::move(batch->threads.back());
+              }
+              batch->threads.pop_back();
+              continue;
+            }
+            if (batch->threads[i].get_id() != self) {
+              next = std::move(batch->threads[i]);
+              if (i + 1 < batch->threads.size()) {
+                batch->threads[i] = std::move(batch->threads.back());
+              }
+              batch->threads.pop_back();
+              break;
+            }
+            ++i;
           }
-          if (retired_[i].get_id() != self) {
-            next = std::move(retired_[i]);
-            retired_[i] = std::move(retired_.back());
-            retired_.pop_back();
-            break;
+          if (batch->threads.empty()) {
+            *link = batch->next;
+            batch->next = empty_head;
+            empty_head = batch;
+          } else {
+            link = &batch->next;
           }
-          ++i;
+          if (next.joinable()) break;
         }
+      }
+      while (empty_head != nullptr) {
+        RetiredThreadBatch* batch = empty_head;
+        empty_head = batch->next;
+        delete batch;
       }
       if (!next.joinable()) return;
       next.join();
@@ -88,7 +102,7 @@ class RetiredThreadReaper {
 
  private:
   std::mutex mutex_;
-  std::vector<std::thread> retired_;
+  RetiredThreadBatch* head_{nullptr};
 };
 
 RetiredThreadReaper& retired_thread_reaper() noexcept {
@@ -286,8 +300,8 @@ void leave_mutex_critical_section() noexcept {
   theta::this_thread::leave_critical_section();
 }
 
-void retire_worker_threads(std::vector<std::thread>& threads) noexcept {
-  retired_thread_reaper().retire(threads);
+void retire_worker_batch(std::unique_ptr<RetiredThreadBatch> batch) noexcept {
+  retired_thread_reaper().retire(std::move(batch));
 }
 
 void reap_retired_worker_threads() noexcept { retired_thread_reaper().reap(); }
@@ -347,7 +361,9 @@ TaskNode* pop_task(Queue& queue) noexcept {
 FixedThreadPool::State::State(size_t threads)
     : num_threads(threads),
       critical_slots(
-          std::make_unique<detail::ThreadCriticalSectionSlot[]>(threads)) {}
+          std::make_unique<detail::ThreadCriticalSectionSlot[]>(threads)),
+      primary_retire_batch(std::make_unique<detail::RetiredThreadBatch>()),
+      overflow_retire_batch(std::make_unique<detail::RetiredThreadBatch>()) {}
 
 FixedThreadPool::FixedThreadPool(size_t num_threads) {
   detail::reap_retired_worker_threads();
@@ -512,19 +528,25 @@ void FixedThreadPool::State::retire_on_worker() noexcept {
   work_state.fetch_or(kDraining);
   notify_work();
 
-  std::vector<std::thread> primary;
-  std::vector<std::thread> overflow;
+  std::unique_ptr<detail::RetiredThreadBatch> primary_batch;
+  std::unique_ptr<detail::RetiredThreadBatch> overflow_batch;
   {
     const std::lock_guard join_lock(join_mutex);
     const std::lock_guard wake_lock(wake_mutex);
     retired_on_worker = true;
-    primary = std::move(workers);
-    overflow = std::move(overflow_workers);
+    if (primary_retire_batch) {
+      primary_retire_batch->threads.swap(workers);
+      primary_batch = std::move(primary_retire_batch);
+    }
+    if (overflow_retire_batch) {
+      overflow_retire_batch->threads.swap(overflow_workers);
+      overflow_batch = std::move(overflow_retire_batch);
+    }
     joined = true;
     join_cv.notify_all();
   }
-  detail::retire_worker_threads(primary);
-  detail::retire_worker_threads(overflow);
+  detail::retire_worker_batch(std::move(primary_batch));
+  detail::retire_worker_batch(std::move(overflow_batch));
 }
 
 void FixedThreadPool::State::sync_wait_enter(void* context) noexcept {
@@ -557,13 +579,13 @@ void FixedThreadPool::State::spawn_overflow_if_needed_locked() noexcept {
   const auto index = num_threads + overflow_count;
   try {
     if (retired_on_worker) {
-      std::vector<std::thread> late;
-      late.reserve(1);
-      late.emplace_back([state = shared_from_this(), index] {
+      auto late_batch = std::make_unique<detail::RetiredThreadBatch>();
+      late_batch->threads.reserve(1);
+      late_batch->threads.emplace_back([state = shared_from_this(), index] {
         state->run_worker(index, true);
       });
       ++overflow_count;
-      detail::retire_worker_threads(late);
+      detail::retire_worker_batch(std::move(late_batch));
     } else {
       overflow_workers.reserve(overflow_workers.size() + 1);
       overflow_workers.emplace_back([state = shared_from_this(), index] {

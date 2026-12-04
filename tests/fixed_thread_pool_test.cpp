@@ -756,17 +756,22 @@ TEST(FixedThreadPoolTest, WorkerCallbackJoinAndSelfDestruction) {
   std::latch owner_released(1);
   std::latch callback_finished(1);
   std::atomic<bool> finished_after_reset{false};
+  std::atomic<size_t> retire_allocs{std::numeric_limits<size_t>::max()};
 
   for (size_t i = 0; i < kSiblingTasks; ++i) {
     pool->post([&] { siblings_done.fetch_add(1, std::memory_order_relaxed); });
   }
 
   pool->post([pool, &trigger_ready, &owner_released, &callback_finished,
-              &finished_after_reset]() mutable {
+              &finished_after_reset, &retire_allocs]() mutable {
     trigger_ready.count_down();
     owner_released.wait();
+    const auto allocs_before = alloc_probe::heap_allocation_count;
     pool->join();
     pool.reset();
+    const auto allocs_after = alloc_probe::heap_allocation_count;
+    retire_allocs.store(allocs_after - allocs_before,
+                        std::memory_order_release);
     finished_after_reset.store(true, std::memory_order_release);
     callback_finished.count_down();
   });
@@ -778,7 +783,47 @@ TEST(FixedThreadPoolTest, WorkerCallbackJoinAndSelfDestruction) {
   theta::detail::reap_retired_worker_threads();
 
   EXPECT_TRUE(finished_after_reset.load(std::memory_order_acquire));
+  EXPECT_EQ(retire_allocs.load(std::memory_order_acquire), 0U);
   EXPECT_EQ(siblings_done.load(std::memory_order_relaxed), kSiblingTasks);
+}
+
+TEST(FixedThreadPoolTest,
+     ConcurrentExternalJoinCallersBothWaitUntilWorkersExit) {
+  theta::FixedThreadPool pool(2);
+  std::latch started(1);
+  std::latch release_worker(1);
+  std::latch join_callers_entered(2);
+  std::atomic<bool> task_finished{false};
+
+  pool.post([&] {
+    started.count_down();
+    release_worker.wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    task_finished.store(true, std::memory_order_release);
+  });
+
+  started.wait();
+
+  std::array<std::atomic<bool>, 2> saw_finished{};
+  std::array<std::thread, 2> joiners;
+  for (size_t i = 0; i < joiners.size(); ++i) {
+    joiners[i] = std::thread([&, i] {
+      join_callers_entered.count_down();
+      pool.join();
+      saw_finished[i].store(task_finished.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    });
+  }
+
+  join_callers_entered.wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  release_worker.count_down();
+
+  for (auto& joiner : joiners) joiner.join();
+
+  EXPECT_TRUE(task_finished.load(std::memory_order_acquire));
+  EXPECT_TRUE(saw_finished[0].load(std::memory_order_acquire));
+  EXPECT_TRUE(saw_finished[1].load(std::memory_order_acquire));
 }
 
 }  // namespace

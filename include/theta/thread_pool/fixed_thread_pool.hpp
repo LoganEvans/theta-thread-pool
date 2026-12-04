@@ -124,6 +124,8 @@ class FixedThreadPool {
     bool joined{false};
     std::vector<std::thread> workers;
     std::vector<std::thread> overflow_workers;
+    std::unique_ptr<detail::RetiredThreadBatch> primary_retire_batch;
+    std::unique_ptr<detail::RetiredThreadBatch> overflow_retire_batch;
   };
 
   std::shared_ptr<State> state_;

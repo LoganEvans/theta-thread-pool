@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -67,7 +68,12 @@ void flush_deferred_slot_nice(ThreadCriticalSectionSlot& slot) noexcept;
 uint32_t current_critical_section_depth() noexcept;
 void enter_mutex_critical_section() noexcept;
 void leave_mutex_critical_section() noexcept;
-void retire_worker_threads(std::vector<std::thread>& threads) noexcept;
+struct RetiredThreadBatch {
+  RetiredThreadBatch* next{nullptr};
+  std::vector<std::thread> threads;
+};
+
+void retire_worker_batch(std::unique_ptr<RetiredThreadBatch> batch) noexcept;
 void reap_retired_worker_threads() noexcept;
 
 }  // namespace theta::detail
