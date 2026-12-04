@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <future>
 #include <latch>
 #include <limits>
@@ -97,21 +98,137 @@ struct InlinePool {
 
 struct ErrorCodeSender {
   using sender_concept = ex::sender_t;
-  using value_tuple = std::tuple<>;
+  using value_tuple = std::tuple<int>;
+  using completion_signatures =
+      ex::CompletionSignatures<ex::set_value_t(int),
+                               ex::set_error_t(std::error_code)>;
+
+  bool fail;
 
   template <typename Receiver>
   struct Op {
+    using operation_state_concept = ex::operation_state_t;
+
     Receiver receiver;
+    bool fail;
 
     void start() noexcept {
-      ex::set_error(std::move(receiver),
-                    std::make_error_code(std::errc::permission_denied));
+      if (fail) {
+        ex::set_error(std::move(receiver),
+                      std::make_error_code(std::errc::invalid_argument));
+      } else {
+        ex::set_value(std::move(receiver), 42);
+      }
     }
   };
 
   template <typename Receiver>
-  auto connect(Receiver receiver) const {
-    return Op<Receiver>{std::move(receiver)};
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
+    return Op<Receiver>{std::move(receiver), fail};
+  }
+};
+
+struct EmptySender {
+  using sender_concept = ex::sender_t;
+  using value_tuple = std::tuple<>;
+  using completion_signatures = ex::CompletionSignatures<ex::set_value_t()>;
+
+  template <typename Receiver>
+  struct EmptyOp {
+    using operation_state_concept = ex::operation_state_t;
+
+    static inline thread_local std::optional<Receiver> target;
+
+    EmptyOp() = default;
+    EmptyOp(const EmptyOp&) = delete;
+    EmptyOp& operator=(const EmptyOp&) = delete;
+    EmptyOp(EmptyOp&&) = delete;
+    EmptyOp& operator=(EmptyOp&&) = delete;
+
+    void start() noexcept {
+      auto receiver = std::move(*target);
+      target.reset();
+      ex::set_value(std::move(receiver));
+    }
+  };
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const noexcept {
+    using Op = EmptyOp<Receiver>;
+    static_assert(std::is_empty_v<Op>);
+    static_assert(!std::is_move_constructible_v<Op>);
+    Op::target.emplace(std::move(receiver));
+    return Op{};
+  }
+};
+
+using StrictResult = std::variant<std::monostate, int, std::error_code>;
+
+template <bool CanStop>
+struct StrictErrorCodeReceiver {
+  using receiver_concept = ex::receiver_t;
+
+  StrictResult* result;
+
+  void set_value(int value) noexcept { *result = value; }
+  void set_error(std::error_code error) noexcept { *result = error; }
+  void set_error(std::exception_ptr) noexcept = delete;
+  void set_stopped() noexcept
+    requires CanStop
+  {
+    *result = std::monostate{};
+  }
+};
+
+template <bool CanStop, typename Sender>
+void expect_error_code_completion(Sender sender, bool fail) {
+  using ValuesAndErrors = ErrorCodeSender::completion_signatures;
+  using WithStop = ex::CompletionSignatures<ex::set_value_t(int),
+                                            ex::set_error_t(std::error_code),
+                                            ex::set_stopped_t()>;
+  using Expected = std::conditional_t<CanStop, WithStop, ValuesAndErrors>;
+  static_assert(
+      std::is_same_v<typename Sender::completion_signatures, Expected>);
+
+  StrictResult result;
+  auto op =
+      ex::connect(std::move(sender), StrictErrorCodeReceiver<CanStop>{&result});
+  ex::start(op);
+  const StrictResult expected =
+      fail ? StrictResult{std::make_error_code(std::errc::invalid_argument)}
+           : StrictResult{42};
+  EXPECT_EQ(result, expected);
+}
+
+struct MultipleValuesSender {
+  using sender_concept = ex::sender_t;
+  using value_tuple = std::tuple<int>;
+  using completion_signatures =
+      ex::CompletionSignatures<ex::set_value_t(int), ex::set_value_t(int, int)>;
+
+  bool pair;
+
+  template <typename Receiver>
+  struct Op {
+    using operation_state_concept = ex::operation_state_t;
+
+    Receiver receiver;
+    bool pair;
+
+    void start() noexcept {
+      if (pair) {
+        ex::set_value(std::move(receiver), 19, 23);
+      } else {
+        ex::set_value(std::move(receiver), 42);
+      }
+    }
+  };
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
+    return Op<Receiver>{std::move(receiver), pair};
   }
 };
 
@@ -168,6 +285,103 @@ TEST(FixedThreadPool, WhenAllFlattensValuesAndOmitsVoid) {
       ex::continues_on(ex::just(2, 3), scheduler)));
   EXPECT_EQ(result, (std::optional{std::tuple{1, 2, 3}}));
   EXPECT_EQ(ex::sync_wait(ex::when_all()), std::optional{std::monostate{}});
+}
+
+TEST(FixedThreadPool, WhenAllStartsEmptyImmovableChildOperations) {
+  EXPECT_EQ(ex::sync_wait(ex::when_all(EmptySender{}, ex::just(42))),
+            std::optional{42});
+}
+
+TEST(FixedThreadPool, AdaptorsAdvertiseAndDeliverTypedErrors) {
+  Signal signal = Signal::kNone;
+  InlinePool pool{&signal};
+  const ex::PoolScheduler scheduler{&pool};
+
+  for (const bool fail : {false, true}) {
+    const ErrorCodeSender source{fail};
+    expect_error_code_completion<false>(
+        ex::then(source, [](int value) noexcept { return value; }), fail);
+    expect_error_code_completion<true>(ex::continues_on(source, scheduler),
+                                       fail);
+    expect_error_code_completion<false>(
+        ex::let_value(source,
+                      [](int& value) noexcept { return ex::just(value); }),
+        fail);
+    expect_error_code_completion<false>(
+        ex::let_value(ex::just(fail),
+                      [](bool& child_fails) noexcept {
+                        return ErrorCodeSender{child_fails};
+                      }),
+        fail);
+    expect_error_code_completion<true>(
+        ex::bulk(source, 1, [](size_t, int&) noexcept {}), fail);
+    expect_error_code_completion<true>(ex::when_all(ex::just(), source), fail);
+  }
+}
+
+TEST(FixedThreadPool, AdaptorsHandleEachAdvertisedValuePack) {
+  const auto sum = [](auto... values) noexcept { return (values + ...); };
+  const auto make_child = [](auto&... values) noexcept {
+    return ex::just((values + ...));
+  };
+  const auto visit = [](size_t, auto&...) noexcept {};
+  using Expected = ex::CompletionSignatures<ex::set_value_t(int)>;
+
+  Signal signal = Signal::kNone;
+  InlinePool pool{&signal};
+  const ex::PoolScheduler scheduler{&pool};
+
+  for (const bool pair : {false, true}) {
+    const MultipleValuesSender source{pair};
+    auto then = ex::then(source, sum);
+    auto let = ex::let_value(source, make_child);
+    static_assert(
+        std::is_same_v<decltype(then)::completion_signatures, Expected>);
+    static_assert(
+        std::is_same_v<decltype(let)::completion_signatures, Expected>);
+    EXPECT_EQ(ex::sync_wait(std::move(then)), std::optional{42});
+    EXPECT_EQ(ex::sync_wait(std::move(let)), std::optional{42});
+    EXPECT_EQ(
+        ex::sync_wait(ex::continues_on(source, scheduler) | ex::then(sum)),
+        std::optional{42});
+    EXPECT_EQ(ex::sync_wait(ex::bulk(source, 1, visit) | ex::then(sum)),
+              std::optional{42});
+    EXPECT_EQ(ex::sync_wait(ex::when_all(source, ex::just(1)) | ex::then(sum)),
+              std::optional{43});
+  }
+}
+
+TEST(FixedThreadPool, BulkFollowsTheLetValueChildPool) {
+  constexpr size_t kCount = 64;
+  constexpr size_t kSecondTile = 4;
+  theta::FixedThreadPool pool_a(1);
+  theta::FixedThreadPool pool_b(4);
+  std::array<std::atomic<unsigned>, kCount> visits{};
+  std::array<std::thread::id, 2> workers{};
+  std::array<std::promise<void>, 2> entered;
+  std::array ready{entered[0].get_future(), entered[1].get_future()};
+
+  auto work = ex::let_value(ex::schedule(pool_a.scheduler()),
+                            [&]() noexcept {
+                              pool_a.request_stop();
+                              return ex::schedule(pool_b.scheduler());
+                            }) |
+              ex::bulk(kCount, [&](size_t index) {
+                EXPECT_TRUE(pool_b.is_current_thread_in_pool());
+                EXPECT_FALSE(pool_a.is_current_thread_in_pool());
+                visits[index].fetch_add(1, std::memory_order_relaxed);
+                if (index == 0 || index == kSecondTile) {
+                  const size_t slot = index == 0 ? 0 : 1;
+                  workers[slot] = std::this_thread::get_id();
+                  entered[slot].set_value();
+                  EXPECT_EQ(ready[1 - slot].wait_for(std::chrono::seconds(5)),
+                            std::future_status::ready);
+                }
+              });
+
+  ASSERT_TRUE(ex::sync_wait(std::move(work)).has_value());
+  EXPECT_NE(workers[0], workers[1]);
+  for (const auto& visit : visits) EXPECT_EQ(visit.load(), 1U);
 }
 
 TEST(FixedThreadPool, BulkTilesRunConcurrentlyAndVisitEveryIndex) {
@@ -251,7 +465,7 @@ TEST(FixedThreadPool, SyncWaitRethrowsAndWhenAllCancelsSiblingBranches) {
   theta::FixedThreadPool pool(2);
   auto fail = [] { throw std::runtime_error("branch failure"); };
   EXPECT_THROW(ex::sync_wait(ex::then(ex::just(), fail)), std::runtime_error);
-  EXPECT_THROW(ex::sync_wait(ErrorCodeSender{}), std::system_error);
+  EXPECT_THROW(ex::sync_wait(ErrorCodeSender{true}), std::system_error);
 
   std::atomic<bool> entered{false};
   auto sibling = ex::starts_on(

@@ -279,12 +279,29 @@ auto get_completion_scheduler(const Env& env) noexcept {
   }
 }
 
+namespace detail {
+
 template <typename Sender, typename Receiver>
-decltype(auto) connect(Sender&& sender, Receiver&& receiver) {
-  if constexpr (requires {
-                  std::forward<Sender>(sender).connect(
-                      std::forward<Receiver>(receiver));
-                }) {
+concept ConnectsDirectly = requires(Sender&& sender, Receiver&& receiver) {
+  std::forward<Sender>(sender).connect(std::forward<Receiver>(receiver));
+};
+
+template <typename Sender, typename Receiver>
+consteval bool nothrow_connect() {
+  if constexpr (ConnectsDirectly<Sender, Receiver>) {
+    return noexcept(std::declval<Sender>().connect(std::declval<Receiver>()));
+  } else {
+    return noexcept(std::decay_t<Sender>(std::declval<Sender&>())
+                        .connect(std::declval<Receiver>()));
+  }
+}
+
+}  // namespace detail
+
+template <typename Sender, typename Receiver>
+decltype(auto) connect(Sender&& sender, Receiver&& receiver) noexcept(
+    detail::nothrow_connect<Sender, Receiver>()) {
+  if constexpr (detail::ConnectsDirectly<Sender, Receiver>) {
     return std::forward<Sender>(sender).connect(
         std::forward<Receiver>(receiver));
   } else {
@@ -299,7 +316,8 @@ void start(Op& op) noexcept {
 }
 
 template <typename Scheduler>
-auto schedule(Scheduler&& scheduler) {
+auto schedule(Scheduler&& scheduler) noexcept(
+    noexcept(std::forward<Scheduler>(scheduler).schedule())) {
   return std::forward<Scheduler>(scheduler).schedule();
 }
 
@@ -318,15 +336,7 @@ struct TupleTraits;
 template <typename... Values>
 struct TupleTraits<std::tuple<Values...>> {
   using Stored = std::tuple<std::decay_t<Values>...>;
-  using Signatures =
-      CompletionSignatures<set_value_t(Values...),
-                           set_error_t(std::exception_ptr), set_stopped_t()>;
-
-  template <typename Fn>
-  using Result = std::invoke_result_t<Fn, Values...>;
-
-  template <typename Fn>
-  using BorrowedResult = std::invoke_result_t<Fn, std::decay_t<Values>&...>;
+  using Signatures = CompletionSignatures<set_value_t(Values...)>;
 };
 
 template <typename Tuple>
@@ -334,6 +344,174 @@ using StoredTuple = typename TupleTraits<Tuple>::Stored;
 
 template <typename Tuple>
 using SignaturesFor = typename TupleTraits<Tuple>::Signatures;
+
+template <typename Sender>
+using SenderSignatures =
+    typename std::remove_cvref_t<Sender>::completion_signatures;
+
+template <typename... Lists>
+struct UniqueSignatures;
+
+template <typename... Kept>
+struct UniqueSignatures<CompletionSignatures<Kept...>> {
+  using Type = CompletionSignatures<Kept...>;
+};
+
+template <typename... Kept, typename... Rest>
+struct UniqueSignatures<CompletionSignatures<Kept...>, CompletionSignatures<>,
+                        Rest...>
+    : UniqueSignatures<CompletionSignatures<Kept...>, Rest...> {};
+
+template <typename... Kept, typename Head, typename... Tail, typename... Rest>
+struct UniqueSignatures<CompletionSignatures<Kept...>,
+                        CompletionSignatures<Head, Tail...>, Rest...>
+    : UniqueSignatures<std::conditional_t<(std::is_same_v<Head, Kept> || ...),
+                                          CompletionSignatures<Kept...>,
+                                          CompletionSignatures<Kept..., Head>>,
+                       CompletionSignatures<Tail...>, Rest...> {};
+
+template <typename... Lists>
+using ConcatUniqueSignatures =
+    typename UniqueSignatures<CompletionSignatures<>, Lists...>::Type;
+
+template <typename Tag, typename Signature>
+struct SelectSignature {
+  using Type = CompletionSignatures<>;
+};
+
+template <typename Tag, typename... Args>
+struct SelectSignature<Tag, Tag(Args...)> {
+  using Type = CompletionSignatures<Tag(Args...)>;
+};
+
+template <typename Tag, typename... Signatures>
+auto select_signatures(CompletionSignatures<Signatures...>)
+    -> ConcatUniqueSignatures<
+        typename SelectSignature<Tag, Signatures>::Type...>;
+
+template <typename Signatures>
+using ExtractValueSignatures =
+    decltype(select_signatures<set_value_t>(Signatures{}));
+
+template <typename Signatures>
+using ExtractErrorSignatures =
+    decltype(select_signatures<set_error_t>(Signatures{}));
+
+template <typename Signatures>
+using ExtractStoppedSignatures =
+    decltype(select_signatures<set_stopped_t>(Signatures{}));
+
+template <typename Signatures>
+using HasStoppedSignature = std::is_same<ExtractStoppedSignatures<Signatures>,
+                                         CompletionSignatures<set_stopped_t()>>;
+
+template <bool Include>
+using ExceptionSignatureIf =
+    std::conditional_t<Include,
+                       CompletionSignatures<set_error_t(std::exception_ptr)>,
+                       CompletionSignatures<>>;
+
+template <typename... Args, typename... Rest>
+auto first_value_tuple(CompletionSignatures<set_value_t(Args...), Rest...>)
+    -> std::tuple<Args...>;
+
+auto first_value_tuple(CompletionSignatures<>) -> std::tuple<>;
+
+template <typename Signatures>
+using FirstValueTuple =
+    decltype(first_value_tuple(ExtractValueSignatures<Signatures>{}));
+
+template <typename Signature>
+inline constexpr bool kNothrowStore = false;
+
+template <typename Tag, typename... Args>
+inline constexpr bool kNothrowStore<Tag(Args...)> =
+    (std::is_nothrow_constructible_v<std::decay_t<Args>, Args> && ...);
+
+template <typename... Signatures>
+constexpr bool nothrow_store(CompletionSignatures<Signatures...>) noexcept {
+  return (kNothrowStore<Signatures> && ...);
+}
+
+template <typename Tag, typename... Args>
+struct StoredCompletion {
+  std::tuple<std::decay_t<Args>...> args;
+
+  explicit StoredCompletion(Args... values) noexcept(
+      kNothrowStore<Tag(Args...)>)
+      : args(std::forward<Args>(values)...) {}
+
+  template <typename Receiver>
+  void deliver(Receiver& receiver) noexcept {
+    if constexpr (std::is_same_v<Tag, set_stopped_t>) {
+      execution::set_stopped(std::move(receiver));
+    } else {
+      std::apply(
+          [&receiver](auto&... values) {
+            if constexpr (std::is_same_v<Tag, set_value_t>) {
+              execution::set_value(std::move(receiver),
+                                   static_cast<Args>(values)...);
+            } else {
+              execution::set_error(std::move(receiver),
+                                   static_cast<Args>(values)...);
+            }
+          },
+          args);
+    }
+  }
+};
+
+template <typename Signature>
+struct CompletionStorage;
+
+template <typename Tag, typename... Args>
+struct CompletionStorage<Tag(Args...)> {
+  using Type = StoredCompletion<Tag, Args&&...>;
+};
+
+template <typename Signature>
+using CompletionStorageFor = typename CompletionStorage<Signature>::Type;
+
+template <typename... Alternatives>
+auto completion_variant(CompletionSignatures<Alternatives...>)
+    -> std::variant<std::monostate, Alternatives...>;
+
+template <template <typename> typename Alternative, typename... Signatures>
+auto completion_storage(CompletionSignatures<Signatures...>)
+    -> decltype(completion_variant(
+        ConcatUniqueSignatures<
+            CompletionSignatures<Alternative<Signatures>>...>{}));
+
+template <typename Signatures>
+using StoredCompletions =
+    decltype(completion_storage<CompletionStorageFor>(Signatures{}));
+
+template <typename Storage, typename Receiver>
+void deliver_completion(Storage& storage, Receiver& receiver) noexcept {
+  std::visit(
+      [&receiver](auto& completion) {
+        if constexpr (!std::is_same_v<std::decay_t<decltype(completion)>,
+                                      std::monostate>) {
+          completion.deliver(receiver);
+        }
+      },
+      storage);
+}
+
+template <typename Receiver, typename Store>
+bool try_store(Receiver& receiver, Store&& store) noexcept {
+  if constexpr (std::is_nothrow_invocable_v<Store>) {
+    std::forward<Store>(store)();
+  } else {
+    try {
+      std::forward<Store>(store)();
+    } catch (...) {
+      execution::set_error(std::move(receiver), std::current_exception());
+      return false;
+    }
+  }
+  return true;
+}
 
 template <typename Scheduler>
 struct CompletionEnv {
@@ -379,13 +557,6 @@ class Immovable {
   Immovable(const Immovable&) = delete;
   Immovable& operator=(const Immovable&) = delete;
   ~Immovable() = default;
-};
-
-template <typename Fn>
-struct LazyOp {
-  Fn make;
-
-  operator std::invoke_result_t<Fn>() && { return std::move(make)(); }
 };
 
 template <typename Fn>
@@ -438,7 +609,8 @@ class ScheduleOp : public TaskNode, private detail::Immovable {
  public:
   using operation_state_concept = operation_state_t;
 
-  ScheduleOp(Pool* pool, Receiver receiver)
+  ScheduleOp(Pool* pool, Receiver receiver) noexcept(
+      std::is_nothrow_move_constructible_v<Receiver>)
       : pool_(pool), receiver_(std::move(receiver)) {}
 
   void start() noexcept {
@@ -470,7 +642,8 @@ class ScheduleSender {
  public:
   using sender_concept = sender_t;
   using value_tuple = std::tuple<>;
-  using completion_signatures = detail::SignaturesFor<value_tuple>;
+  using completion_signatures =
+      CompletionSignatures<set_value_t(), set_stopped_t()>;
 
   explicit ScheduleSender(Pool* pool) noexcept : pool_(pool) {}
 
@@ -479,7 +652,8 @@ class ScheduleSender {
   }
 
   template <typename Receiver>
-  auto connect(Receiver receiver) const {
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
     return ScheduleOp<Pool, Receiver>(pool_, std::move(receiver));
   }
 
@@ -548,7 +722,9 @@ struct JustSender {
   value_tuple values;
 
   template <typename Receiver>
-  auto connect(Receiver receiver) && {
+  auto connect(Receiver receiver) && noexcept(
+      std::is_nothrow_move_constructible_v<Receiver> &&
+      std::is_nothrow_move_constructible_v<value_tuple>) {
     return JustOp<Receiver, value_tuple>{std::move(receiver),
                                          std::move(values)};
   }
@@ -598,14 +774,33 @@ struct ThenReceiver {
   void set_stopped() noexcept { execution::set_stopped(std::move(receiver)); }
 };
 
+template <typename Fn, typename Signature>
+struct ThenValue;
+
+template <typename Fn, typename... Args>
+struct ThenValue<Fn, set_value_t(Args...)> {
+  using Result = std::invoke_result_t<Fn, Args...>;
+  using Values = std::conditional_t<std::is_void_v<Result>, std::tuple<>,
+                                    std::tuple<Result>>;
+  using Signatures = SignaturesFor<Values>;
+  static constexpr bool kNothrow = std::is_nothrow_invocable_v<Fn, Args...>;
+};
+
+template <typename Fn, typename Source, typename... Values>
+auto then_signatures(Source, CompletionSignatures<Values...>)
+    -> ConcatUniqueSignatures<
+        typename ThenValue<Fn, Values>::Signatures...,
+        ExtractErrorSignatures<Source>,
+        ExceptionSignatureIf<(!ThenValue<Fn, Values>::kNothrow || ...)>,
+        ExtractStoppedSignatures<Source>>;
+
 template <typename Sender, typename Fn>
 struct ThenSender {
   using sender_concept = sender_t;
-  using Result =
-      typename TupleTraits<SenderValues<Sender>>::template Result<Fn>;
-  using value_tuple = std::conditional_t<std::is_void_v<Result>, std::tuple<>,
-                                         std::tuple<Result>>;
-  using completion_signatures = SignaturesFor<value_tuple>;
+  using Source = SenderSignatures<Sender>;
+  using completion_signatures =
+      decltype(then_signatures<Fn>(Source{}, ExtractValueSignatures<Source>{}));
+  using value_tuple = FirstValueTuple<completion_signatures>;
 
   Sender sender;
   Fn fn;
@@ -613,7 +808,9 @@ struct ThenSender {
   decltype(auto) get_env() const noexcept { return execution::get_env(sender); }
 
   template <typename Receiver>
-  auto connect(Receiver receiver) && {
+  auto connect(Receiver receiver) && noexcept(noexcept(execution::connect(
+      std::move(sender),
+      ThenReceiver<Receiver, Fn>{std::move(receiver), std::move(fn)}))) {
     return execution::connect(
         std::move(sender),
         ThenReceiver<Receiver, Fn>{std::move(receiver), std::move(fn)});
@@ -640,9 +837,73 @@ struct OpReceiver {
   }
 };
 
-template <typename Sender, typename Fn>
-using ChildSender =
-    typename TupleTraits<SenderValues<Sender>>::template BorrowedResult<Fn>;
+struct SignatureReceiver {
+  using receiver_concept = receiver_t;
+
+  template <typename... Values>
+  void set_value(Values&&...) noexcept {}
+
+  template <typename Error>
+  void set_error(Error&&) noexcept {}
+
+  void set_stopped() noexcept {}
+};
+
+template <typename Fn, typename Signature>
+struct LetValueChild;
+
+template <typename Fn, typename... Args>
+struct LetValueChild<Fn, set_value_t(Args...)> {
+  using Sender = std::invoke_result_t<Fn, std::decay_t<Args>&...>;
+  using Signatures = SenderSignatures<Sender>;
+
+  template <typename Receiver>
+  static constexpr bool kNothrow =
+      kNothrowStore<set_value_t(Args...)> &&
+      std::is_nothrow_invocable_v<Fn, std::decay_t<Args>&...> &&
+      noexcept(
+          execution::connect(std::declval<Sender>(), std::declval<Receiver>()));
+};
+
+template <typename Fn, typename Source, typename... Values>
+auto let_value_signatures(Source, CompletionSignatures<Values...>)
+    -> ConcatUniqueSignatures<
+        typename LetValueChild<Fn, Values>::Signatures...,
+        ExtractErrorSignatures<Source>, ExtractStoppedSignatures<Source>,
+        ExceptionSignatureIf<
+            (!LetValueChild<Fn, Values>::template kNothrow<SignatureReceiver> ||
+             ...)>>;
+
+template <typename Fn, typename Receiver, typename Signature>
+struct LetValueState;
+
+template <typename Fn, typename Receiver, typename... Args>
+struct LetValueState<Fn, Receiver, set_value_t(Args...)> : private Immovable {
+  using Child = LetValueChild<Fn, set_value_t(Args...)>;
+  using Op = decltype(execution::connect(std::declval<typename Child::Sender>(),
+                                         std::declval<Receiver>()));
+
+  std::tuple<std::decay_t<Args>...> values;
+  Op op;
+
+  LetValueState(Fn&& fn, Receiver receiver,
+                Args... args) noexcept(Child::template kNothrow<Receiver>)
+      : values(std::forward<Args>(args)...),
+        op(std::apply(
+            [&fn, &receiver](auto&... borrowed) {
+              return execution::connect(std::invoke(std::move(fn), borrowed...),
+                                        std::move(receiver));
+            },
+            values)) {}
+};
+
+template <typename Fn, typename Receiver, typename Signature>
+struct LetValueStorage;
+
+template <typename Fn, typename Receiver, typename... Args>
+struct LetValueStorage<Fn, Receiver, set_value_t(Args...)> {
+  using Type = LetValueState<Fn, Receiver, set_value_t(Args&&...)>;
+};
 
 template <typename Sender, typename Fn, typename Receiver>
 class LetValueOp : private Immovable {
@@ -672,8 +933,12 @@ class LetValueOp : private Immovable {
 
   using UpstreamOp = decltype(execution::connect(std::declval<Sender>(),
                                                  UpstreamReceiver{{nullptr}}));
-  using ChildOp = decltype(execution::connect(
-      std::declval<ChildSender<Sender, Fn>>(), ChildReceiver{{nullptr}}));
+  template <typename Signature>
+  using ChildState =
+      typename LetValueStorage<Fn, ChildReceiver, Signature>::Type;
+
+  using Values = ExtractValueSignatures<SenderSignatures<Sender>>;
+  using Children = decltype(completion_storage<ChildState>(Values{}));
 
  public:
   using operation_state_concept = operation_state_t;
@@ -689,43 +954,39 @@ class LetValueOp : private Immovable {
   void start() noexcept { execution::start(upstream_); }
 
  private:
-  template <typename... Values>
-  void launch(Values&&... values) noexcept {
-    try {
-      values_.emplace(std::forward<Values>(values)...);
-      child_.emplace(LazyOp{[this] {
-        return std::apply(
-            [this](auto&... args) {
-              return execution::connect(std::invoke(std::move(fn_), args...),
-                                        ChildReceiver{{this}});
-            },
-            *values_);
-      }});
-    } catch (...) {
-      execution::set_error(std::move(receiver_), std::current_exception());
-      return;
-    }
-    execution::start(*child_);
+  template <typename... Args>
+  void launch(Args&&... args) noexcept {
+    using Signature = set_value_t(Args && ...);
+    using State = ChildState<Signature>;
+    using Child = LetValueChild<Fn, Signature>;
+    const bool stored = try_store(
+        receiver_, [&]() noexcept(Child::template kNothrow<ChildReceiver>) {
+          children_.template emplace<State>(std::move(fn_),
+                                            ChildReceiver{{this}},
+                                            std::forward<Args>(args)...);
+        });
+    if (stored) execution::start(std::get<State>(children_).op);
   }
 
   Receiver receiver_;
   Fn fn_;
   [[no_unique_address]] Scheduler scheduler_;
-  std::optional<StoredTuple<SenderValues<Sender>>> values_;
-  std::optional<ChildOp> child_;
+  Children children_;
   UpstreamOp upstream_;
 };
 
 template <typename Sender, typename Fn>
 struct LetValueSender {
   using sender_concept = sender_t;
-  using value_tuple = SenderValues<ChildSender<Sender, Fn>>;
-  using completion_signatures = SignaturesFor<value_tuple>;
+  using Source = SenderSignatures<Sender>;
+  using completion_signatures = decltype(let_value_signatures<Fn>(
+      Source{}, ExtractValueSignatures<Source>{}));
+  using value_tuple = FirstValueTuple<completion_signatures>;
 
   Sender sender;
   Fn fn;
 
-  decltype(auto) get_env() const noexcept { return execution::get_env(sender); }
+  empty_env get_env() const noexcept { return {}; }
 
   template <typename Receiver>
   auto connect(Receiver receiver) && {
@@ -739,8 +1000,15 @@ class ContinuesOnOp : private Immovable {
   struct UpstreamReceiver : OpReceiver<ContinuesOnOp, Receiver> {
     template <typename... Values>
     void set_value(Values&&... values) noexcept {
-      this->op->handoff(std::forward<Values>(values)...);
+      this->op->template handoff<set_value_t>(std::forward<Values>(values)...);
     }
+
+    template <typename Error>
+    void set_error(Error&& error) noexcept {
+      this->op->template handoff<set_error_t>(std::forward<Error>(error));
+    }
+
+    void set_stopped() noexcept { this->op->template handoff<set_stopped_t>(); }
   };
 
   struct TargetReceiver : OpReceiver<ContinuesOnOp, Receiver> {
@@ -767,28 +1035,20 @@ class ContinuesOnOp : private Immovable {
   void start() noexcept { execution::start(upstream_); }
 
  private:
-  template <typename... Values>
-  void handoff(Values&&... values) noexcept {
-    try {
-      values_.emplace(std::forward<Values>(values)...);
-    } catch (...) {
-      execution::set_error(std::move(receiver_), std::current_exception());
-      return;
-    }
-    execution::start(target_);
+  template <typename Tag, typename... Args>
+  void handoff(Args&&... args) noexcept {
+    using Completion = StoredCompletion<Tag, Args&&...>;
+    const bool stored =
+        try_store(receiver_, [&]() noexcept(kNothrowStore<Tag(Args && ...)>) {
+          completion_.template emplace<Completion>(std::forward<Args>(args)...);
+        });
+    if (stored) execution::start(target_);
   }
 
-  void deliver() noexcept {
-    std::apply(
-        [this](auto&&... values) {
-          execution::set_value(std::move(receiver_),
-                               std::forward<decltype(values)>(values)...);
-        },
-        std::move(*values_));
-  }
+  void deliver() noexcept { deliver_completion(completion_, receiver_); }
 
   Receiver receiver_;
-  std::optional<StoredTuple<SenderValues<Sender>>> values_;
+  StoredCompletions<SenderSignatures<Sender>> completion_;
   TargetOp target_;
   UpstreamOp upstream_;
 };
@@ -796,8 +1056,18 @@ class ContinuesOnOp : private Immovable {
 template <typename Sender, typename Scheduler>
 struct ContinuesOnSender {
   using sender_concept = sender_t;
-  using value_tuple = StoredTuple<SenderValues<Sender>>;
-  using completion_signatures = SignaturesFor<value_tuple>;
+  using Source = SenderSignatures<Sender>;
+  using Target = SenderSignatures<decltype(execution::schedule(
+      std::declval<const Scheduler&>()))>;
+  using completion_signatures = ConcatUniqueSignatures<
+      ExtractValueSignatures<Source>, ExtractErrorSignatures<Source>,
+      ExtractErrorSignatures<Target>,
+      ExceptionSignatureIf<!nothrow_store(Source{})>,
+      std::conditional_t<HasStoppedSignature<Source>::value ||
+                             HasStoppedSignature<Target>::value,
+                         CompletionSignatures<set_stopped_t()>,
+                         CompletionSignatures<>>>;
+  using value_tuple = FirstValueTuple<completion_signatures>;
 
   Sender sender;
   Scheduler scheduler;
@@ -810,6 +1080,18 @@ struct ContinuesOnSender {
         std::move(sender), scheduler, std::move(receiver));
   }
 };
+
+template <typename Fn, typename Signature>
+inline constexpr bool kNothrowBulkFunction = false;
+
+template <typename Fn, typename... Args>
+inline constexpr bool kNothrowBulkFunction<Fn, set_value_t(Args...)> =
+    std::is_nothrow_invocable_v<Fn&, size_t, std::decay_t<Args>&...>;
+
+template <typename Fn, typename... Values>
+constexpr bool bulk_function_nothrow(CompletionSignatures<Values...>) noexcept {
+  return (kNothrowBulkFunction<Fn, Values> && ...);
+}
 
 template <typename Sender, typename Fn, typename Receiver, typename Scheduler>
 class BulkOp : private Immovable {
@@ -830,6 +1112,7 @@ class BulkOp : private Immovable {
                                                  UpstreamReceiver{{nullptr}}));
   using Token = std::decay_t<decltype(execution::get_stop_token(
       execution::get_env(std::declval<const Receiver&>())))>;
+  using Values = ExtractValueSignatures<SenderSignatures<Sender>>;
   static constexpr size_t kInlineTiles = 16;
   static constexpr size_t kMaxTiles = std::numeric_limits<size_t>::max() - 1;
 
@@ -842,6 +1125,8 @@ class BulkOp : private Immovable {
         fn_(std::move(fn)),
         scheduler_(std::move(scheduler)),
         count_(count),
+        token_(execution::get_stop_token(
+            execution::get_env(std::as_const(receiver_)))),
         upstream_(
             execution::connect(std::move(sender), UpstreamReceiver{{this}})) {}
 
@@ -849,37 +1134,50 @@ class BulkOp : private Immovable {
   void start() noexcept { execution::start(upstream_); }
 
  private:
-  template <typename... Values>
-  void launch(Values&&... values) noexcept {
-    try {
-      token_.emplace(execution::get_stop_token(
-          execution::get_env(std::as_const(receiver_))));
-      values_.emplace(std::forward<Values>(values)...);
+  template <typename... Args>
+  void launch(Args&&... args) noexcept {
+    using Completion = StoredCompletion<set_value_t, Args&&...>;
+    const bool stored = try_store(
+        receiver_, [&]() noexcept(kNothrowStore<set_value_t(Args && ...)>) {
+          values_.template emplace<Completion>(std::forward<Args>(args)...);
+        });
+    if (!stored) return;
+
+    if (count_ != 0 && !token_.stop_requested()) {
       if constexpr (kIsPoolScheduler<Scheduler>) {
-        auto* pool = scheduler_.pool();
-        if (pool != nullptr && count_ != 0 && !token_->stop_requested()) {
-          submit(*pool);
+        if (auto* pool = scheduler_.pool()) {
+          submit(std::max<size_t>(1, pool->num_threads()),
+                 [pool](TaskNode* node) noexcept { pool->enqueue_task(node); });
           return;
         }
       }
-    } catch (...) {
-      execution::set_error(std::move(receiver_), std::current_exception());
-      return;
+
+      const auto& ctx = theta::detail::current_worker_context();
+      if (ctx.pool != nullptr && ctx.enqueue_on_pool != nullptr &&
+          ctx.pool_concurrency > 1) {
+        submit(ctx.pool_concurrency,
+               [pool = ctx.pool, enqueue = ctx.enqueue_on_pool](
+                   TaskNode* node) noexcept { enqueue(pool, node); });
+        return;
+      }
     }
     run_range(0, count_);
     complete();
   }
 
-  template <typename Pool>
-  void submit(Pool& pool) {
-    const size_t concurrency = std::max<size_t>(1, pool.num_threads());
+  template <typename Enqueue>
+  void submit(size_t concurrency, Enqueue enqueue) noexcept {
     const size_t limit =
         concurrency > kMaxTiles / 4 ? kMaxTiles : 4 * concurrency;
-    const size_t num_tiles = std::min(count_, limit);
+    size_t num_tiles = std::min(count_, limit);
     Tile* tiles = inline_tiles_.data();
     if (num_tiles > inline_tiles_.size()) {
-      overflow_tiles_ = std::make_unique<Tile[]>(num_tiles);
-      tiles = overflow_tiles_.get();
+      try {
+        overflow_tiles_ = std::make_unique<Tile[]>(num_tiles);
+        tiles = overflow_tiles_.get();
+      } catch (const std::bad_alloc&) {
+        num_tiles = inline_tiles_.size();
+      }
     }
 
     const size_t width = count_ / num_tiles;
@@ -893,7 +1191,7 @@ class BulkOp : private Immovable {
       tiles[i].owner = this;
       tiles[i].first = first;
       tiles[i].last = last;
-      pool.enqueue_task(&tiles[i]);
+      enqueue(&tiles[i]);
       first = last;
     }
     release_ref();
@@ -910,24 +1208,40 @@ class BulkOp : private Immovable {
     self->release_ref();
   }
 
-  void run_range(size_t first, size_t last) noexcept {
-    try {
-      std::apply(
-          [this, first, last](auto&... args) {
-            for (size_t index = first; index < last; ++index) {
-              if (stopped_.load(std::memory_order_relaxed) ||
-                  token_->stop_requested()) {
-                return;
-              }
-              std::invoke(fn_, size_t{index}, args...);
-            }
-          },
-          *values_);
-    } catch (...) {
-      const std::lock_guard lock(error_mutex_);
-      if (!error_) error_ = std::current_exception();
-      stopped_.store(true, std::memory_order_relaxed);
+  template <typename... Args>
+  void invoke_range(size_t first, size_t last, Args&... args) {
+    for (size_t index = first; index < last; ++index) {
+      if (stopped_.load(std::memory_order_relaxed) || token_.stop_requested()) {
+        return;
+      }
+      std::invoke(fn_, size_t{index}, args...);
     }
+  }
+
+  void run_range(size_t first, size_t last) noexcept {
+    std::visit(
+        [this, first, last](auto& completion) {
+          if constexpr (!std::is_same_v<std::decay_t<decltype(completion)>,
+                                        std::monostate>) {
+            std::apply(
+                [this, first, last](auto&... args) {
+                  if constexpr (std::is_nothrow_invocable_v<
+                                    Fn&, size_t, decltype(args)...>) {
+                    invoke_range(first, last, args...);
+                  } else {
+                    try {
+                      invoke_range(first, last, args...);
+                    } catch (...) {
+                      const std::lock_guard lock(error_mutex_);
+                      if (!error_) error_ = std::current_exception();
+                      stopped_.store(true, std::memory_order_relaxed);
+                    }
+                  }
+                },
+                completion.args);
+          }
+        },
+        values_);
   }
 
   void release_ref() noexcept {
@@ -936,18 +1250,16 @@ class BulkOp : private Immovable {
   }
 
   void complete() noexcept {
-    if (error_) {
-      execution::set_error(std::move(receiver_), std::move(error_));
-    } else if (stopped_.load(std::memory_order_relaxed) ||
-               token_->stop_requested()) {
+    if constexpr (!bulk_function_nothrow<Fn>(Values{})) {
+      if (error_) {
+        execution::set_error(std::move(receiver_), std::move(error_));
+        return;
+      }
+    }
+    if (stopped_.load(std::memory_order_relaxed) || token_.stop_requested()) {
       execution::set_stopped(std::move(receiver_));
     } else {
-      std::apply(
-          [this](auto&&... args) {
-            execution::set_value(std::move(receiver_),
-                                 std::forward<decltype(args)>(args)...);
-          },
-          std::move(*values_));
+      deliver_completion(values_, receiver_);
     }
   }
 
@@ -955,8 +1267,8 @@ class BulkOp : private Immovable {
   Fn fn_;
   [[no_unique_address]] Scheduler scheduler_;
   size_t count_;
-  std::optional<StoredTuple<SenderValues<Sender>>> values_;
-  std::optional<Token> token_;
+  Token token_;
+  StoredCompletions<Values> values_;
   std::array<Tile, kInlineTiles> inline_tiles_{};
   std::unique_ptr<Tile[]> overflow_tiles_;
   std::atomic<size_t> remaining_refs_{0};
@@ -969,8 +1281,14 @@ class BulkOp : private Immovable {
 template <typename Sender, typename Fn>
 struct BulkSender {
   using sender_concept = sender_t;
-  using value_tuple = StoredTuple<SenderValues<Sender>>;
-  using completion_signatures = SignaturesFor<value_tuple>;
+  using Source = SenderSignatures<Sender>;
+  using Values = ExtractValueSignatures<Source>;
+  using completion_signatures = ConcatUniqueSignatures<
+      Values, ExtractErrorSignatures<Source>,
+      ExceptionSignatureIf<!bulk_function_nothrow<Fn>(Values{}) ||
+                           !nothrow_store(Values{})>,
+      CompletionSignatures<set_stopped_t()>>;
+  using value_tuple = FirstValueTuple<completion_signatures>;
 
   Sender sender;
   size_t count;
@@ -980,7 +1298,8 @@ struct BulkSender {
 
   template <typename Receiver>
   auto connect(Receiver receiver) && {
-    auto scheduler = bound_scheduler(sender, receiver);
+    auto scheduler =
+        execution::get_completion_scheduler(execution::get_env(sender));
     return BulkOp<Sender, Fn, Receiver, decltype(scheduler)>(
         std::move(sender), count, std::move(fn), std::move(receiver),
         std::move(scheduler));
@@ -1015,6 +1334,69 @@ struct StopCallbackFor<std::stop_token> {
   using Type = std::stop_callback<CancelChildren>;
 };
 
+template <size_t Index, typename Op>
+struct WhenAllChildSlot {
+  Op op;
+  unsigned char non_empty_padding{0};
+
+  template <typename Senders, typename MakeReceiver>
+  WhenAllChildSlot(Senders& senders, MakeReceiver& make_receiver)
+      : op(execution::connect(
+            std::move(std::get<Index>(senders)),
+            make_receiver(std::integral_constant<size_t, Index>{}))) {}
+};
+
+template <typename Indices, typename... Ops>
+struct WhenAllChildStorage;
+
+template <size_t... Indices, typename... Ops>
+struct WhenAllChildStorage<std::index_sequence<Indices...>, Ops...>
+    : WhenAllChildSlot<Indices, Ops>... {
+  template <typename Senders, typename MakeReceiver>
+  explicit WhenAllChildStorage([[maybe_unused]] Senders& senders,
+                               [[maybe_unused]] MakeReceiver make_receiver)
+      : WhenAllChildSlot<Indices, Ops>(senders, make_receiver)... {}
+
+  void start() noexcept {
+    (execution::start(static_cast<WhenAllChildSlot<Indices, Ops>&>(*this).op),
+     ...);
+  }
+};
+
+template <typename... Left, typename... Right>
+auto join_value_packs(set_value_t (*)(Left...), set_value_t (*)(Right...))
+    -> CompletionSignatures<set_value_t(std::decay_t<Left>...,
+                                        std::decay_t<Right>...)>;
+
+template <typename Left, typename... Right>
+using JoinRightValuePacks = ConcatUniqueSignatures<decltype(join_value_packs(
+    static_cast<Left*>(nullptr), static_cast<Right*>(nullptr)))...>;
+
+template <typename... Left, typename... Right>
+auto join_value_lists(CompletionSignatures<Left...>,
+                      CompletionSignatures<Right...>)
+    -> ConcatUniqueSignatures<JoinRightValuePacks<Left, Right...>...>;
+
+template <typename... Senders>
+struct WhenAllValues;
+
+template <>
+struct WhenAllValues<> {
+  using Type = CompletionSignatures<set_value_t()>;
+};
+
+template <typename Sender, typename... Rest>
+struct WhenAllValues<Sender, Rest...> {
+  using Type = decltype(join_value_lists(
+      ExtractValueSignatures<SenderSignatures<Sender>>{},
+      typename WhenAllValues<Rest...>::Type{}));
+};
+
+template <typename... Senders>
+using WhenAllErrors = ConcatUniqueSignatures<
+    ExtractErrorSignatures<SenderSignatures<Senders>>...,
+    ExceptionSignatureIf<(!nothrow_store(SenderSignatures<Senders>{}) || ...)>>;
+
 template <typename Receiver, typename Indices, typename... Senders>
 class WhenAllOp;
 
@@ -1042,7 +1424,7 @@ class WhenAllOp<Receiver, std::index_sequence<Indices...>, Senders...>
 
     template <typename Error>
     void set_error(Error&& error) noexcept {
-      owner->fail(to_exception_ptr(std::forward<Error>(error)));
+      owner->fail(std::forward<Error>(error));
     }
 
     void set_stopped() noexcept {
@@ -1051,17 +1433,21 @@ class WhenAllOp<Receiver, std::index_sequence<Indices...>, Senders...>
     }
   };
 
-  using Children = std::tuple<decltype(execution::connect(
-      std::declval<Senders>(), BranchReceiver<Indices>{nullptr}))...>;
+  using Children =
+      WhenAllChildStorage<std::index_sequence<Indices...>,
+                          decltype(execution::connect(
+                              std::declval<Senders>(),
+                              BranchReceiver<Indices>{nullptr}))...>;
 
  public:
   using operation_state_concept = operation_state_t;
 
-  WhenAllOp([[maybe_unused]] std::tuple<Senders...> senders, Receiver receiver)
-      : receiver_(std::move(receiver)), children_(LazyOp{[this, &senders] {
-          return execution::connect(std::move(std::get<Indices>(senders)),
-                                    BranchReceiver<Indices>{this});
-        }}...) {}
+  WhenAllOp(std::tuple<Senders...> senders, Receiver receiver)
+      : receiver_(std::move(receiver)),
+        children_(senders,
+                  [this]<size_t Index>(std::integral_constant<size_t, Index>) {
+                    return BranchReceiver<Index>{this};
+                  }) {}
 
   void start() noexcept {
     auto token =
@@ -1071,55 +1457,94 @@ class WhenAllOp<Receiver, std::index_sequence<Indices...>, Senders...>
       return;
     }
     callback_.emplace(token, CancelChildren{stop_source_});
-    (execution::start(std::get<Indices>(children_)), ...);
+    children_.start();
     release_ref();
   }
 
  private:
   template <size_t Index, typename... Values>
   void store_value(Values&&... values) noexcept {
-    try {
-      std::get<Index>(values_).emplace(std::forward<Values>(values)...);
-    } catch (...) {
-      fail(std::current_exception());
-      return;
+    using Completion = StoredCompletion<set_value_t, Values&&...>;
+    auto& storage = std::get<Index>(values_);
+    if constexpr (kNothrowStore<set_value_t(Values && ...)>) {
+      storage.template emplace<Completion>(std::forward<Values>(values)...);
+    } else {
+      try {
+        storage.template emplace<Completion>(std::forward<Values>(values)...);
+      } catch (...) {
+        fail(std::current_exception());
+        return;
+      }
     }
     release_ref();
   }
 
-  void fail(std::exception_ptr error) noexcept {
+  template <typename Error>
+  void fail(Error&& error) noexcept {
+    using Completion = StoredCompletion<set_error_t, Error&&>;
     {
       const std::lock_guard lock(error_mutex_);
-      if (!error_) error_ = std::move(error);
+      if (error_.index() == 0) {
+        if constexpr (kNothrowStore<set_error_t(Error&&)>) {
+          error_.template emplace<Completion>(std::forward<Error>(error));
+        } else {
+          try {
+            error_.template emplace<Completion>(std::forward<Error>(error));
+          } catch (...) {
+            using Exception =
+                StoredCompletion<set_error_t, std::exception_ptr&&>;
+            error_.template emplace<Exception>(std::current_exception());
+          }
+        }
+      }
     }
     stop_source_.request_stop();
     release_ref();
   }
 
+  void deliver_values() noexcept {
+    if constexpr (sizeof...(Senders) == 0) {
+      execution::set_value(std::move(receiver_));
+    } else {
+      std::visit(
+          [this](auto&... completions) {
+            if constexpr ((!std::is_same_v<std::decay_t<decltype(completions)>,
+                                           std::monostate> &&
+                           ...)) {
+              auto values = std::tuple_cat(
+                  std::apply([](auto&... args) { return std::tie(args...); },
+                             completions.args)...);
+              std::apply(
+                  [this](auto&... args) {
+                    execution::set_value(std::move(receiver_),
+                                         std::move(args)...);
+                  },
+                  values);
+            }
+          },
+          std::get<Indices>(values_)...);
+    }
+  }
+
   void release_ref() noexcept {
     if (remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
 
-    if (error_) {
-      execution::set_error(std::move(receiver_), std::move(error_));
+    if (error_.index() != 0) {
+      deliver_completion(error_, receiver_);
     } else if (stop_source_.stop_requested()) {
       execution::set_stopped(std::move(receiver_));
     } else {
-      auto values = std::tuple_cat(
-          std::apply([](auto&... args) { return std::tie(args...); },
-                     *std::get<Indices>(values_))...);
-      std::apply(
-          [this](auto&... args) {
-            execution::set_value(std::move(receiver_), std::move(args)...);
-          },
-          values);
+      deliver_values();
     }
   }
 
   Receiver receiver_;
   std::stop_source stop_source_;
-  std::tuple<std::optional<StoredTuple<SenderValues<Senders>>>...> values_;
+  std::tuple<
+      StoredCompletions<ExtractValueSignatures<SenderSignatures<Senders>>>...>
+      values_;
   theta::Mutex error_mutex_;
-  std::exception_ptr error_;
+  StoredCompletions<WhenAllErrors<Senders...>> error_;
   std::atomic<size_t> remaining_{sizeof...(Senders) + 1};
   Children children_;
   std::optional<typename StopCallbackFor<Token>::Type> callback_;
@@ -1128,9 +1553,11 @@ class WhenAllOp<Receiver, std::index_sequence<Indices...>, Senders...>
 template <typename... Senders>
 struct WhenAllSender {
   using sender_concept = sender_t;
-  using value_tuple = decltype(std::tuple_cat(
-      std::declval<StoredTuple<SenderValues<Senders>>>()...));
-  using completion_signatures = SignaturesFor<value_tuple>;
+  using completion_signatures =
+      ConcatUniqueSignatures<typename WhenAllValues<Senders...>::Type,
+                             WhenAllErrors<Senders...>,
+                             CompletionSignatures<set_stopped_t()>>;
+  using value_tuple = FirstValueTuple<completion_signatures>;
 
   std::tuple<Senders...> senders;
 
