@@ -33,6 +33,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <theta/pi_mutex.hpp>
 #endif
 
 #include "theta/thread_pool/detail/decaying_histogram.hpp"
@@ -426,6 +428,65 @@ int thread_nice(int32_t tid) {
   return value;
 }
 
+// Installs a deterministic theta-mutex nice driver so tests never depend on
+// RLIMIT_NICE or on seccomp permitting SYS_setpriority. Destroy it only after
+// every thread that may reach the driver has been joined.
+class ScopedMockNiceDriver {
+ public:
+  explicit ScopedMockNiceDriver(const theta::detail::ThreadCriticalSectionSlot*
+                                    watched = nullptr) noexcept
+      : watched_slot_(watched),
+        ops_{&ScopedMockNiceDriver::min_raisable_nice,
+             &ScopedMockNiceDriver::apply_nice, this} {
+    theta::detail::mutex::set_nice_driver_for_test(&ops_);
+  }
+
+  ScopedMockNiceDriver(const ScopedMockNiceDriver&) = delete;
+  ScopedMockNiceDriver& operator=(const ScopedMockNiceDriver&) = delete;
+
+  ~ScopedMockNiceDriver() {
+    theta::detail::mutex::set_nice_driver_for_test(nullptr);
+  }
+
+  // Demotions applied while the watched slot has depth != 0 are counted.
+  void watch(const theta::detail::ThreadCriticalSectionSlot* slot) noexcept {
+    watched_slot_.store(slot, std::memory_order_release);
+  }
+
+  std::atomic<unsigned> apply_count{0};
+  std::atomic<int> last_nice{0};
+  std::atomic<int32_t> last_tid{0};
+  std::atomic<unsigned> mid_scope_demotions{0};
+
+ private:
+  static int8_t min_raisable_nice(void*) noexcept {
+    return static_cast<int8_t>(-20);
+  }
+
+  static int apply_nice(void* ctx, int32_t tid, uint32_t,
+                        int8_t target_nice) noexcept {
+    auto& self = *static_cast<ScopedMockNiceDriver*>(ctx);
+    const auto* slot = self.watched_slot_.load(std::memory_order_acquire);
+    if (target_nice > 0 && slot != nullptr &&
+        slot->depth.load(std::memory_order_acquire) != 0) {
+      self.mid_scope_demotions.fetch_add(1);
+    }
+    self.last_tid.store(tid);
+    self.last_nice.store(static_cast<int>(target_nice));
+    self.apply_count.fetch_add(1);
+    return 0;
+  }
+
+  std::atomic<const theta::detail::ThreadCriticalSectionSlot*> watched_slot_;
+  theta::detail::mutex::NiceDriverOps ops_;
+};
+
+void wait_until_at_least(const std::atomic<uint32_t>& value, uint32_t target) {
+  while (value.load(std::memory_order_acquire) < target) {
+    std::this_thread::yield();
+  }
+}
+
 TEST(NiceRequests, RejectsOutOfRangeArguments) {
   theta::detail::ThreadCriticalSectionSlot slot;
   const auto tid = theta::detail::current_tid();
@@ -438,14 +499,14 @@ TEST(NiceRequests, RejectsOutOfRangeArguments) {
 }
 
 TEST(NiceRequests, DemotionIsDeferredUntilOuterScopeExit) {
-  const bool can_demote = theta::detail::can_reversibly_set_nice(6);
-  std::thread worker([can_demote] {
+  ScopedMockNiceDriver driver;
+  std::thread worker([&driver] {
     const uint64_t tok = theta::detail::register_worker_pi_thread();
     const int32_t tid = theta::detail::current_tid();
     theta::detail::ThreadCriticalSectionSlot slot;
     slot.bind_thread(tid, tok);
     const theta::detail::CriticalSectionRegistration registration(slot);
-    const int original = thread_nice(tid);
+    driver.watch(&slot);
     {
       const theta::CriticalSectionScope outer;
       {
@@ -453,45 +514,46 @@ TEST(NiceRequests, DemotionIsDeferredUntilOuterScopeExit) {
         EXPECT_EQ(slot.depth.load(), 2U);
       }
       EXPECT_EQ(slot.depth.load(), 1U);
-      EXPECT_EQ(theta::detail::request_worker_nice(slot, tid, 6, tok),
-                can_demote);
-      EXPECT_EQ(slot.deferred_nice.load(),
-                can_demote ? 6 : theta::detail::kNoDeferredNice);
-      EXPECT_EQ(thread_nice(tid), original);
+      EXPECT_TRUE(theta::detail::request_worker_nice(slot, tid, 6, tok));
+      EXPECT_EQ(slot.deferred_nice.load(), 6);
+      EXPECT_EQ(driver.apply_count.load(), 0U);
     }
     EXPECT_EQ(slot.deferred_nice.load(), theta::detail::kNoDeferredNice);
-    EXPECT_EQ(thread_nice(tid), can_demote ? 6 : original);
+    EXPECT_EQ(driver.apply_count.load(), 1U);
+    EXPECT_EQ(driver.last_nice.load(), 6);
+    EXPECT_EQ(driver.mid_scope_demotions.load(), 0U);
+    driver.watch(nullptr);
   });
   worker.join();
 }
 
 TEST(NiceRequests, PromotionCancelsPendingDeferral) {
-  if (thread_nice(theta::detail::current_tid()) != 0) GTEST_SKIP();
-  const bool can_demote = theta::detail::can_reversibly_set_nice(6);
-  std::thread worker([can_demote] {
+  ScopedMockNiceDriver driver;
+  std::thread worker([&driver] {
     const uint64_t tok = theta::detail::register_worker_pi_thread();
     const int32_t tid = theta::detail::current_tid();
     theta::detail::ThreadCriticalSectionSlot slot;
     slot.bind_thread(tid, tok);
     const theta::detail::CriticalSectionRegistration registration(slot);
+    driver.watch(&slot);
     {
       const theta::CriticalSectionScope scope;
-      if (can_demote) {
-        EXPECT_TRUE(theta::detail::request_worker_nice(slot, tid, 6, tok));
-      } else {
-        slot.deferred_nice.store(6);
-      }
+      EXPECT_TRUE(theta::detail::request_worker_nice(slot, tid, 6, tok));
       EXPECT_EQ(slot.deferred_nice.load(), 6);
-      theta::detail::request_worker_nice(slot, tid, 0, tok);
+      EXPECT_EQ(driver.apply_count.load(), 0U);
+      EXPECT_TRUE(theta::detail::request_worker_nice(slot, tid, 0, tok));
       EXPECT_EQ(slot.deferred_nice.load(), theta::detail::kNoDeferredNice);
     }
     EXPECT_EQ(slot.deferred_nice.load(), theta::detail::kNoDeferredNice);
-    EXPECT_EQ(thread_nice(tid), 0);
+    EXPECT_LE(driver.last_nice.load(), 0);
+    EXPECT_EQ(driver.mid_scope_demotions.load(), 0U);
+    driver.watch(nullptr);
   });
   worker.join();
 }
 
 TEST(NiceRequests, FallsBackFromTokenToTidToSetpriority) {
+  ScopedMockNiceDriver driver;
   std::latch ready(1);
   std::latch finish(1);
   int32_t reg_tid = 0;
@@ -504,12 +566,23 @@ TEST(NiceRequests, FallsBackFromTokenToTidToSetpriority) {
   });
   ready.wait();
 
-  const int reg_nice = thread_nice(reg_tid);
   EXPECT_NE(reg_tok, 0ULL);
-  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, reg_nice, reg_tok));
+
+  // Valid token: routed through the registered table to the driver.
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, 6, reg_tok));
+  EXPECT_EQ(driver.apply_count.load(), 1U);
+  EXPECT_EQ(driver.last_nice.load(), 6);
+
+  // Stale token: falls back to the tid-based set_thread_base_nice.
   const uint64_t stale_tok = (uint64_t{999999} << 16) | 1ULL;
-  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, reg_nice, stale_tok));
-  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, reg_nice, 0ULL));
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, 4, stale_tok));
+  EXPECT_EQ(driver.apply_count.load(), 2U);
+  EXPECT_EQ(driver.last_nice.load(), 4);
+
+  // No token at all.
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, 0, 0ULL));
+  EXPECT_EQ(driver.apply_count.load(), 3U);
+  EXPECT_EQ(driver.last_nice.load(), 0);
 
   std::latch unreg_ready(1);
   std::latch unreg_finish(1);
@@ -520,8 +593,19 @@ TEST(NiceRequests, FallsBackFromTokenToTidToSetpriority) {
     unreg_finish.wait();
   });
   unreg_ready.wait();
-  EXPECT_TRUE(
-      theta::detail::set_worker_nice(unreg_tid, thread_nice(unreg_tid), 0ULL));
+
+  // An unregistered thread bypasses theta-mutex's table and reaches the raw
+  // ::setpriority fallback, whose result depends on the sandbox's seccomp
+  // policy. Mirror it and require the same outcome without touching the
+  // driver.
+  const int unreg_nice = thread_nice(unreg_tid);
+  const bool raw_setprio_ok =
+      (::setpriority(PRIO_PROCESS, static_cast<id_t>(unreg_tid), unreg_nice) ==
+       0);
+  const unsigned applies_before = driver.apply_count.load();
+  EXPECT_EQ(theta::detail::set_worker_nice(unreg_tid, unreg_nice, 0ULL),
+            raw_setprio_ok);
+  EXPECT_EQ(driver.apply_count.load(), applies_before);
 
   unreg_finish.count_down();
   finish.count_down();
@@ -530,10 +614,17 @@ TEST(NiceRequests, FallsBackFromTokenToTidToSetpriority) {
 }
 
 TEST(NiceRequests, RequesterRacingScopeExitNeverChangesNiceInsideScope) {
-  constexpr int kIterations = 2000;
+  // Each iteration the worker holds a scope while the requester issues
+  // demotions (depth != 0 is guaranteed for those calls), then the requester
+  // keeps issuing requests while the worker leaves the scope. The worker only
+  // re-enters after the requester finishes the iteration, so any demotion the
+  // driver sees with depth != 0 means a request leaked into a live scope.
+  constexpr uint32_t kIterations = 2000;
   theta::detail::ThreadCriticalSectionSlot slot;
-  std::atomic<bool> done{false};
-  std::atomic<unsigned> mid_scope_changes{0};
+  ScopedMockNiceDriver driver(&slot);
+  std::atomic<uint32_t> entered{0};
+  std::atomic<uint32_t> released{0};
+  std::atomic<uint32_t> finished{0};
   std::latch ready(1);
   int32_t worker_tid = 0;
   uint64_t worker_tok = 0;
@@ -544,25 +635,35 @@ TEST(NiceRequests, RequesterRacingScopeExitNeverChangesNiceInsideScope) {
     slot.bind_thread(worker_tid, worker_tok);
     const theta::detail::CriticalSectionRegistration registration(slot);
     ready.count_down();
-    while (!done.load(std::memory_order_acquire)) {
-      const theta::CriticalSectionScope scope;
-      const int entry_nice = thread_nice(worker_tid);
-      std::this_thread::yield();
-      if (thread_nice(worker_tid) != entry_nice) {
-        mid_scope_changes.fetch_add(1, std::memory_order_relaxed);
+    for (uint32_t i = 1; i <= kIterations; ++i) {
+      {
+        const theta::CriticalSectionScope scope;
+        entered.store(i, std::memory_order_release);
+        wait_until_at_least(released, i);
       }
+      wait_until_at_least(finished, i);
     }
   });
   ready.wait();
 
-  for (int i = 0; i < kIterations; ++i) {
+  for (uint32_t i = 1; i <= kIterations; ++i) {
+    wait_until_at_least(entered, i);
+    // The worker is pinned inside its scope: demotions must be deferred.
+    EXPECT_TRUE(
+        theta::detail::request_worker_nice(slot, worker_tid, 6, worker_tok));
+    theta::detail::request_worker_nice(slot, worker_tid, 0, worker_tok);
+    theta::detail::request_worker_nice(slot, worker_tid, 6, worker_tok);
+    released.store(i, std::memory_order_release);
+    // Race the outermost scope exit and its deferred flush.
+    theta::detail::request_worker_nice(slot, worker_tid, 0, worker_tok);
     theta::detail::request_worker_nice(slot, worker_tid, 6, worker_tok);
     theta::detail::request_worker_nice(slot, worker_tid, 0, worker_tok);
+    finished.store(i, std::memory_order_release);
   }
-  done.store(true, std::memory_order_release);
   worker.join();
 
-  EXPECT_EQ(mid_scope_changes.load(), 0U);
+  EXPECT_EQ(driver.mid_scope_demotions.load(), 0U);
+  EXPECT_GT(driver.apply_count.load(), 0U);
   EXPECT_EQ(slot.depth.load(), 0U);
 }
 

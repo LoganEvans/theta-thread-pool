@@ -206,7 +206,9 @@ bool request_worker_nice(ThreadCriticalSectionSlot& slot, int32_t tid,
 }
 
 uint32_t current_critical_section_depth() noexcept {
-  return current_critical_section_slot().depth.load(std::memory_order_relaxed);
+  return std::max(
+      current_critical_section_slot().depth.load(std::memory_order_relaxed),
+      static_cast<uint32_t>(theta::this_thread::critical_section_depth()));
 }
 
 void enter_mutex_critical_section() noexcept {
