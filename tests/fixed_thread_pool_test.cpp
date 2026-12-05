@@ -20,6 +20,7 @@
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
+#include <string>
 #include <system_error>
 #include <theta/arch.hpp>
 #include <thread>
@@ -231,6 +232,463 @@ struct MultipleValuesSender {
     return Op<Receiver>{std::move(receiver), pair};
   }
 };
+
+struct ReceiverSensitiveSender {
+  using sender_concept = ex::sender_t;
+  using value_tuple = std::tuple<>;
+  using completion_signatures = ex::CompletionSignatures<ex::set_value_t()>;
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const
+      noexcept(std::is_empty_v<std::remove_cvref_t<Receiver>>) {
+    if constexpr (!std::is_empty_v<std::remove_cvref_t<Receiver>>) {
+      throw std::runtime_error("child connect");
+    }
+    return ex::connect(ex::just(), std::move(receiver));
+  }
+};
+
+struct StrictExceptionReceiver {
+  using receiver_concept = ex::receiver_t;
+
+  std::exception_ptr* error;
+
+  void set_value() noexcept { ADD_FAILURE() << "unexpected value"; }
+  void set_error(std::exception_ptr caught) noexcept {
+    *error = std::move(caught);
+  }
+  template <typename Error>
+  void set_error(Error&&) noexcept = delete;
+  void set_stopped() noexcept = delete;
+};
+
+TEST(FixedThreadPool, LetValueAdvertisesReceiverDependentConnectError) {
+  auto sender = ex::just() | ex::let_value([]() noexcept {
+                  return ReceiverSensitiveSender{};
+                });
+  using Expected =
+      ex::CompletionSignatures<ex::set_value_t(),
+                               ex::set_error_t(std::exception_ptr)>;
+  static_assert(
+      std::is_same_v<decltype(sender)::completion_signatures, Expected>);
+
+  std::exception_ptr error;
+  auto op = ex::connect(std::move(sender), StrictExceptionReceiver{&error});
+  ex::start(op);
+
+  ASSERT_TRUE(error);
+  try {
+    std::rethrow_exception(error);
+  } catch (const std::runtime_error& caught) {
+    EXPECT_STREQ(caught.what(), "child connect");
+  }
+}
+
+template <typename T>
+struct ReferenceSender {
+  using sender_concept = ex::sender_t;
+  using value_tuple = std::tuple<T&>;
+  using completion_signatures = ex::CompletionSignatures<ex::set_value_t(T&)>;
+
+  T* value;
+
+  template <typename Receiver>
+  struct Op {
+    using operation_state_concept = ex::operation_state_t;
+
+    Receiver receiver;
+    T* value;
+
+    void start() noexcept { ex::set_value(std::move(receiver), *value); }
+  };
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
+    return Op<Receiver>{std::move(receiver), value};
+  }
+};
+
+template <typename T>
+struct StrictReferenceReceiver {
+  using receiver_concept = ex::receiver_t;
+
+  T** result;
+
+  void set_value(T& value) noexcept { *result = std::addressof(value); }
+  template <typename Error>
+  void set_error(Error&&) noexcept = delete;
+  void set_stopped() noexcept { ADD_FAILURE() << "unexpected stop"; }
+};
+
+using TwoInts = int[2];
+using ConstStringRefSender = ReferenceSender<const std::string>;
+
+TEST(FixedThreadPool, ContinuesOnAndBulkPreserveArrayReferenceIdentity) {
+  theta::FixedThreadPool pool(2);
+  TwoInts values{11, 29};
+  TwoInts* result = nullptr;
+  std::array<bool, 4> visited{};
+  auto sender =
+      ReferenceSender<TwoInts>{&values} | ex::continues_on(pool.scheduler()) |
+      ex::bulk(visited.size(), [&](size_t index, TwoInts& array) noexcept {
+        EXPECT_EQ(&array, &values);
+        EXPECT_EQ(array[0], 11);
+        EXPECT_EQ(array[1], 29);
+        visited.at(index) = true;
+      });
+  using Expected =
+      ex::CompletionSignatures<ex::set_value_t(TwoInts&), ex::set_stopped_t()>;
+  static_assert(
+      std::is_same_v<decltype(sender)::completion_signatures, Expected>);
+
+  auto op =
+      ex::connect(std::move(sender), StrictReferenceReceiver<TwoInts>{&result});
+  ex::start(op);
+  pool.join();
+
+  ASSERT_EQ(result, &values);
+  EXPECT_EQ((*result)[0], 11);
+  EXPECT_EQ((*result)[1], 29);
+  for (const bool visit : visited) EXPECT_TRUE(visit);
+}
+
+TEST(FixedThreadPool, ContinuesOnAndBulkOwnRvalueArrays) {
+  theta::FixedThreadPool pool(2);
+  TwoInts values{11, 29};
+  auto sender =
+      ex::just() |
+      ex::then([&]() noexcept -> TwoInts&& { return std::move(values); }) |
+      ex::continues_on(pool.scheduler()) |
+      ex::bulk(1,
+               [&](size_t, TwoInts& array) noexcept {
+                 EXPECT_NE(&array, &values);
+                 array[0] += 2;
+               }) |
+      ex::then([](TwoInts&& array) noexcept { return array[0] + array[1]; });
+  using Expected =
+      ex::CompletionSignatures<ex::set_value_t(int), ex::set_stopped_t()>;
+  static_assert(
+      std::is_same_v<decltype(sender)::completion_signatures, Expected>);
+
+  EXPECT_EQ(ex::sync_wait(std::move(sender)), std::optional{42});
+  EXPECT_EQ(values[0], 11);
+}
+
+TEST(FixedThreadPool, BulkStringReferenceNeedsNoExceptionCompletion) {
+  const std::string input = "borrowed";
+  const std::string* result = nullptr;
+  size_t calls = 0;
+  auto sender = ConstStringRefSender{&input} |
+                ex::bulk(8, [&](size_t, const std::string& value) noexcept {
+                  EXPECT_EQ(&value, &input);
+                  ++calls;
+                });
+  using Expected = ex::CompletionSignatures<ex::set_value_t(const std::string&),
+                                            ex::set_stopped_t()>;
+  static_assert(
+      std::is_same_v<decltype(sender)::completion_signatures, Expected>);
+
+  auto op = ex::connect(std::move(sender),
+                        StrictReferenceReceiver<const std::string>{&result});
+  ex::start(op);
+
+  EXPECT_EQ(result, &input);
+  EXPECT_EQ(calls, 8U);
+}
+
+struct ThrowingCopySender {
+  using sender_concept = ex::sender_t;
+  using completion_signatures = ex::CompletionSignatures<ex::set_value_t()>;
+
+  ThrowingCopySender() = default;
+  ThrowingCopySender(const ThrowingCopySender&) noexcept(false) {
+    throw std::runtime_error("schedule sender copy");
+  }
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
+    return ex::connect(ex::just(), std::move(receiver));
+  }
+};
+
+struct ThrowingCopyScheduler {
+  const ThrowingCopySender* sender;
+
+  const ThrowingCopySender& schedule() const noexcept { return *sender; }
+};
+
+template <typename Scheduler>
+concept CanSchedule =
+    requires(const Scheduler& scheduler) { ex::schedule(scheduler); };
+
+TEST(FixedThreadPool, ScheduleIncludesSenderCopyInNoexcept) {
+  const ThrowingCopySender sender;
+  const ThrowingCopyScheduler scheduler{&sender};
+  static_assert(CanSchedule<ThrowingCopyScheduler>);
+  static_assert(!CanSchedule<ex::detail::NoScheduler>);
+  static_assert(!noexcept(ex::schedule(scheduler)));
+
+  EXPECT_THROW((void)ex::schedule(scheduler), std::runtime_error);
+}
+
+enum class TileCompletion { kValue, kError, kConstError };
+
+struct CountingScheduleState {
+  TileCompletion first_completion{TileCompletion::kValue};
+  size_t schedules{0};
+  size_t starts{0};
+  bool running{false};
+};
+
+struct CountingScheduleSender {
+  using sender_concept = ex::sender_t;
+  using value_tuple = std::tuple<>;
+  using completion_signatures =
+      ex::CompletionSignatures<ex::set_value_t(),
+                               ex::set_error_t(std::error_code)>;
+
+  CountingScheduleState* state;
+
+  template <typename Receiver>
+  class Op {
+   public:
+    using operation_state_concept = ex::operation_state_t;
+
+    Op(Receiver receiver, CountingScheduleState* state) noexcept(
+        std::is_nothrow_move_constructible_v<Receiver>)
+        : receiver_(std::move(receiver)), state_(state) {}
+    Op(const Op&) = delete;
+    Op& operator=(const Op&) = delete;
+
+    void start() noexcept {
+      auto* current = state_;
+      const bool first = current->starts++ == 0;
+      current->running = true;
+      if (first && current->first_completion == TileCompletion::kError) {
+        ex::set_error(std::move(receiver_), error_);
+        error_.clear();
+      } else if (first &&
+                 current->first_completion == TileCompletion::kConstError) {
+        ex::set_error(std::move(receiver_), std::as_const(error_));
+        error_.clear();
+      } else {
+        ex::set_value(std::move(receiver_));
+      }
+      current->running = false;
+    }
+
+   private:
+    Receiver receiver_;
+    CountingScheduleState* state_;
+    std::error_code error_{std::make_error_code(std::errc::invalid_argument)};
+  };
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
+    return Op<Receiver>{std::move(receiver), state};
+  }
+};
+
+struct CountingScheduler {
+  using scheduler_concept = ex::scheduler_t;
+
+  CountingScheduleState* state;
+
+  bool operator==(const CountingScheduler&) const noexcept = default;
+
+  auto schedule() const noexcept {
+    ++state->schedules;
+    return CountingScheduleSender{state};
+  }
+};
+
+template <typename Scheduler>
+struct AdvertisedSchedulerSender {
+  using sender_concept = ex::sender_t;
+  using value_tuple = std::tuple<int>;
+  using completion_signatures = ex::CompletionSignatures<ex::set_value_t(int)>;
+
+  Scheduler scheduler;
+
+  auto get_env() const noexcept { return ex::detail::CompletionEnv{scheduler}; }
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
+    return ex::connect(ex::just(42), std::move(receiver));
+  }
+};
+
+TEST(FixedThreadPool, BulkRunsEachIndexOnAdvertisedCustomScheduler) {
+  CountingScheduleState state;
+  std::array<size_t, 16> visits{};
+  auto sender = AdvertisedSchedulerSender{CountingScheduler{&state}} |
+                ex::bulk(visits.size(), [&](size_t index, int& value) noexcept {
+                  EXPECT_TRUE(state.running);
+                  EXPECT_EQ(value, 42);
+                  ++visits.at(index);
+                });
+
+  expect_error_code_completion<true>(std::move(sender), false);
+  EXPECT_EQ(state.schedules, visits.size());
+  EXPECT_EQ(state.starts, visits.size());
+  for (const size_t count : visits) EXPECT_EQ(count, 1U);
+}
+
+TEST(FixedThreadPool, BulkOwnsCustomSchedulerErrorsEmittedAsLvalues) {
+  for (const auto completion :
+       {TileCompletion::kError, TileCompletion::kConstError}) {
+    CountingScheduleState state{.first_completion = completion};
+    auto sender = AdvertisedSchedulerSender{CountingScheduler{&state}} |
+                  ex::bulk(16, [](size_t, int&) noexcept {
+                    ADD_FAILURE() << "unexpected bulk invocation";
+                  });
+
+    expect_error_code_completion<true>(std::move(sender), true);
+    EXPECT_EQ(state.schedules, 16U);
+    EXPECT_EQ(state.starts, 16U);
+  }
+}
+
+TEST(FixedThreadPool, BulkAdvertisesAndDeliversCustomScheduleSetupError) {
+  const ThrowingCopySender child;
+  auto sender = AdvertisedSchedulerSender{ThrowingCopyScheduler{&child}} |
+                ex::bulk(16, [](size_t, int&) noexcept {
+                  ADD_FAILURE() << "unexpected bulk invocation";
+                });
+  using Expected = ex::CompletionSignatures<ex::set_value_t(int),
+                                            ex::set_error_t(std::exception_ptr),
+                                            ex::set_stopped_t()>;
+  static_assert(
+      std::is_same_v<decltype(sender)::completion_signatures, Expected>);
+
+  EXPECT_THROW((void)ex::sync_wait(std::move(sender)), std::runtime_error);
+}
+
+struct ContinuationPool {
+  size_t tasks{0};
+  size_t continuations{0};
+
+  const void* pool_identity() const noexcept { return this; }
+
+  void enqueue_task(theta::TaskNode* node) noexcept {
+    ++tasks;
+    run(node);
+  }
+
+  void enqueue_continuation(theta::TaskNode* node) noexcept {
+    ++continuations;
+    run(node);
+  }
+
+  void run(theta::TaskNode* node) noexcept {
+    const theta::detail::WorkerContextGuard context({.pool = this});
+    node->execute(node, theta::TaskRunMode::kExecute);
+  }
+};
+
+TEST(FixedThreadPool, ScheduleUsesSyncWaitOriginAcrossScheduledEnvironment) {
+  ContinuationPool origin;
+  ContinuationPool remote;
+  const ex::PoolScheduler origin_scheduler{&origin};
+  const ex::PoolScheduler remote_scheduler{&remote};
+
+  EXPECT_TRUE(ex::sync_wait(ex::schedule(origin_scheduler)));
+  EXPECT_EQ(origin.tasks, 1U);
+  EXPECT_EQ(origin.continuations, 0U);
+
+  const theta::detail::WorkerContextGuard context({.pool = &origin});
+  EXPECT_TRUE(ex::sync_wait(ex::schedule(origin_scheduler)));
+  EXPECT_EQ(origin.continuations, 1U);
+
+  EXPECT_TRUE(ex::sync_wait(
+      ex::starts_on(remote_scheduler, ex::schedule(origin_scheduler))));
+  EXPECT_EQ(remote.tasks, 1U);
+  EXPECT_EQ(remote.continuations, 0U);
+  EXPECT_EQ(origin.tasks, 1U);
+  EXPECT_EQ(origin.continuations, 2U);
+}
+
+struct WaitHookPool {
+  enum class Event { kRegister, kEnter, kDrive, kExit, kUnregister };
+
+  theta::TaskNode* pending{nullptr};
+  theta::detail::SyncWaiterNode* waiter{nullptr};
+  std::array<Event, 5> events{};
+  size_t count{0};
+
+  void enqueue_task(theta::TaskNode* node) noexcept { pending = node; }
+
+  void record(Event event) noexcept {
+    ASSERT_LT(count, events.size());
+    events.at(count++) = event;
+  }
+
+  static void register_waiter(void* context,
+                              theta::detail::SyncWaiterNode* node,
+                              bool enter) noexcept {
+    auto& pool = *static_cast<WaitHookPool*>(context);
+    EXPECT_NE(node->cv, nullptr);
+    ASSERT_NE(node->mutex, nullptr);
+    const bool unlocked = node->mutex->try_lock();
+    EXPECT_TRUE(unlocked);
+    if (unlocked) node->mutex->unlock();
+    if (enter) {
+      EXPECT_EQ(node->next, nullptr);
+      EXPECT_EQ(pool.waiter, nullptr);
+      pool.waiter = node;
+      pool.record(Event::kRegister);
+    } else {
+      EXPECT_EQ(pool.waiter, node);
+      pool.waiter = nullptr;
+      pool.record(Event::kUnregister);
+    }
+  }
+
+  static void enter(void* context) noexcept {
+    auto& pool = *static_cast<WaitHookPool*>(context);
+    EXPECT_NE(pool.waiter, nullptr);
+    pool.record(Event::kEnter);
+  }
+
+  static bool drive(void* context) noexcept {
+    auto& pool = *static_cast<WaitHookPool*>(context);
+    pool.record(Event::kDrive);
+    auto* node = std::exchange(pool.pending, nullptr);
+    node->execute(node, theta::TaskRunMode::kExecute);
+    return true;
+  }
+
+  static void exit(void* context) noexcept {
+    auto& pool = *static_cast<WaitHookPool*>(context);
+    EXPECT_NE(pool.waiter, nullptr);
+    pool.record(Event::kExit);
+  }
+};
+
+TEST(FixedThreadPool, SyncWaitRegistersTheWaiterAroundWorkerHooks) {
+  WaitHookPool pool;
+  const theta::detail::WorkerContextGuard context({
+      .pool = &pool,
+      .hook_ctx = &pool,
+      .on_sync_wait_enter = &WaitHookPool::enter,
+      .on_sync_wait_exit = &WaitHookPool::exit,
+      .emergency_drive_step = &WaitHookPool::drive,
+      .register_sync_waiter = &WaitHookPool::register_waiter,
+  });
+  const ex::PoolScheduler scheduler{&pool};
+
+  EXPECT_TRUE(ex::sync_wait(ex::schedule(scheduler)));
+  using Event = WaitHookPool::Event;
+  const std::array expected{Event::kRegister, Event::kEnter, Event::kDrive,
+                            Event::kExit, Event::kUnregister};
+  EXPECT_EQ(pool.count, expected.size());
+  EXPECT_EQ(pool.events, expected);
+  EXPECT_EQ(pool.waiter, nullptr);
+}
 
 TEST(FixedThreadPool, SchedulePublishesTheOperationItself) {
   Signal signal = Signal::kNone;

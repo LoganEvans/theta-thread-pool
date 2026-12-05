@@ -158,6 +158,12 @@ TaskNode* make_detached_task(Fn&& fn) {
   return DetachedTask<std::decay_t<Fn>>::make(std::forward<Fn>(fn));
 }
 
+struct SyncWaiterNode {
+  theta::Mutex* mutex{nullptr};
+  theta::ConditionVariable* cv{nullptr};
+  SyncWaiterNode* next{nullptr};
+};
+
 struct WorkerThreadContext {
   const void* pool{nullptr};
   uint32_t worker_index{0};
@@ -167,6 +173,8 @@ struct WorkerThreadContext {
   bool (*emergency_drive_step)(void*) noexcept {nullptr};
   size_t pool_concurrency{0};
   void (*enqueue_on_pool)(const void*, TaskNode*) noexcept {nullptr};
+  void (*register_sync_waiter)(void*, SyncWaiterNode*,
+                               bool enter) noexcept {nullptr};
 };
 
 inline thread_local WorkerThreadContext worker_thread_context;
@@ -316,8 +324,9 @@ void start(Op& op) noexcept {
 }
 
 template <typename Scheduler>
+  requires requires(Scheduler&& s) { std::forward<Scheduler>(s).schedule(); }
 auto schedule(Scheduler&& scheduler) noexcept(
-    noexcept(std::forward<Scheduler>(scheduler).schedule())) {
+    noexcept(auto(std::forward<Scheduler>(scheduler).schedule()))) {
   return std::forward<Scheduler>(scheduler).schedule();
 }
 
@@ -421,12 +430,83 @@ template <typename Signatures>
 using FirstValueTuple =
     decltype(first_value_tuple(ExtractValueSignatures<Signatures>{}));
 
+template <typename Signature, typename... Signatures>
+constexpr bool has_signature(CompletionSignatures<Signatures...>) noexcept {
+  return (std::is_same_v<Signature, Signatures> || ...);
+}
+
+template <typename... Args>
+inline constexpr bool kNothrowDecayStore =
+    (std::is_nothrow_constructible_v<std::decay_t<Args>, Args&&> && ...);
+
+template <typename Arg>
+struct StoredArg {
+  using Value = std::remove_cvref_t<Arg>;
+
+  template <typename Input>
+    requires std::is_constructible_v<Value, Input&&>
+  explicit StoredArg(Input&& input) noexcept(
+      std::is_nothrow_constructible_v<Value, Input&&>)
+      : value(std::forward<Input>(input)) {}
+
+  Value& borrow() noexcept { return value; }
+
+  Value value;
+};
+
+template <typename T>
+struct StoredArg<T&> {
+  explicit StoredArg(T& arg) noexcept : ptr(std::addressof(arg)) {}
+
+  T& borrow() noexcept { return *ptr; }
+
+  // The sender must keep the referent alive through downstream completion.
+  T* ptr;
+};
+
+template <typename T, size_t Size>
+struct StoredArg<T (&&)[Size]> {
+  using Array = std::remove_cv_t<T>[Size];
+  using Leaf = std::remove_all_extents_t<T>;
+  using Element = std::remove_cv_t<Leaf>;
+
+  explicit StoredArg(T (&&arg)[Size]) noexcept(
+      std::is_nothrow_constructible_v<Element, Leaf&&>)
+      : StoredArg(
+            arg, std::make_index_sequence<sizeof(Array) / sizeof(Element)>{}) {}
+
+  Array& borrow() noexcept { return elems; }
+
+  Array elems;
+
+ private:
+  template <size_t Index, typename Row>
+  static Leaf&& element_at(Row& row) noexcept {
+    using Item = std::remove_extent_t<Row>;
+    if constexpr (std::is_array_v<Item>) {
+      constexpr size_t kStride = sizeof(Item) / sizeof(Element);
+      return element_at<Index % kStride>(row[Index / kStride]);
+    } else {
+      return static_cast<Leaf&&>(row[Index]);
+    }
+  }
+
+  template <size_t... Indices>
+  StoredArg(T (&arg)[Size], std::index_sequence<Indices...>) noexcept(
+      std::is_nothrow_constructible_v<Element, Leaf&&>)
+      : elems{Element(element_at<Indices>(arg))...} {}
+};
+
+template <typename Arg>
+inline constexpr bool kNothrowStoreArg =
+    std::is_nothrow_constructible_v<StoredArg<Arg>, Arg>;
+
 template <typename Signature>
 inline constexpr bool kNothrowStore = false;
 
 template <typename Tag, typename... Args>
 inline constexpr bool kNothrowStore<Tag(Args...)> =
-    (std::is_nothrow_constructible_v<std::decay_t<Args>, Args> && ...);
+    (kNothrowStoreArg<Args&&> && ...);
 
 template <typename... Signatures>
 constexpr bool nothrow_store(CompletionSignatures<Signatures...>) noexcept {
@@ -435,28 +515,37 @@ constexpr bool nothrow_store(CompletionSignatures<Signatures...>) noexcept {
 
 template <typename Tag, typename... Args>
 struct StoredCompletion {
-  std::tuple<std::decay_t<Args>...> args;
+  std::tuple<StoredArg<Args>...> args;
 
-  explicit StoredCompletion(Args... values) noexcept(
-      kNothrowStore<Tag(Args...)>)
-      : args(std::forward<Args>(values)...) {}
+  template <typename... Inputs>
+    requires(std::is_constructible_v<StoredArg<Args>, Inputs&&> && ...)
+  explicit StoredCompletion(Inputs&&... values) noexcept(
+      (std::is_nothrow_constructible_v<StoredArg<Args>, Inputs&&> && ...))
+      : args(std::forward<Inputs>(values)...) {}
+
+  template <typename Fn>
+  void apply_lvalues(Fn&& fn) {
+    std::apply(
+        [&fn](auto&... values) {
+          std::invoke(std::forward<Fn>(fn), values.borrow()...);
+        },
+        args);
+  }
 
   template <typename Receiver>
   void deliver(Receiver& receiver) noexcept {
     if constexpr (std::is_same_v<Tag, set_stopped_t>) {
       execution::set_stopped(std::move(receiver));
     } else {
-      std::apply(
-          [&receiver](auto&... values) {
-            if constexpr (std::is_same_v<Tag, set_value_t>) {
-              execution::set_value(std::move(receiver),
-                                   static_cast<Args>(values)...);
-            } else {
-              execution::set_error(std::move(receiver),
-                                   static_cast<Args>(values)...);
-            }
-          },
-          args);
+      apply_lvalues([&receiver](auto&... values) {
+        if constexpr (std::is_same_v<Tag, set_value_t>) {
+          execution::set_value(std::move(receiver),
+                               static_cast<Args>(values)...);
+        } else {
+          execution::set_error(std::move(receiver),
+                               static_cast<Args>(values)...);
+        }
+      });
     }
   }
 };
@@ -520,12 +609,33 @@ struct CompletionEnv {
   auto get_completion_scheduler() const noexcept { return scheduler; }
 };
 
+template <typename Env>
+const void* get_sync_wait_origin_pool(const Env& env) noexcept {
+  if constexpr (requires { env.get_sync_wait_origin_pool(); }) {
+    return env.get_sync_wait_origin_pool();
+  } else {
+    return nullptr;
+  }
+}
+
+struct SyncWaitEnv {
+  std::stop_token token;
+  const void* origin_pool{nullptr};
+
+  auto get_stop_token() const noexcept { return token; }
+  const void* get_sync_wait_origin_pool() const noexcept { return origin_pool; }
+};
+
 template <typename Env, typename Token>
 struct StopEnv {
   Env base;
   Token token;
 
   auto get_stop_token() const noexcept { return token; }
+
+  const void* get_sync_wait_origin_pool() const noexcept {
+    return detail::get_sync_wait_origin_pool(base);
+  }
 
   template <typename Completion>
   auto get_completion_scheduler() const noexcept {
@@ -540,6 +650,10 @@ struct ScheduledEnv {
 
   auto get_stop_token() const noexcept {
     return execution::get_stop_token(base);
+  }
+
+  const void* get_sync_wait_origin_pool() const noexcept {
+    return detail::get_sync_wait_origin_pool(base);
   }
 
   auto get_completion_scheduler() const noexcept {
@@ -619,6 +733,17 @@ class ScheduleOp : public TaskNode, private detail::Immovable {
       return;
     }
     execute = &ScheduleOp::run_impl;
+    if constexpr (requires {
+                    pool_->enqueue_continuation(this);
+                    pool_->pool_identity();
+                  }) {
+      if (theta::detail::is_in_pool(pool_) ||
+          detail::get_sync_wait_origin_pool(execution::get_env(receiver_)) ==
+              pool_->pool_identity()) {
+        pool_->enqueue_continuation(this);
+        return;
+      }
+    }
     pool_->enqueue_task(this);
   }
 
@@ -684,6 +809,10 @@ inline constexpr bool kIsPoolScheduler = false;
 
 template <typename Pool>
 inline constexpr bool kIsPoolScheduler<PoolScheduler<Pool>> = true;
+
+template <typename Sender>
+using CompletionScheduler = decltype(execution::get_completion_scheduler(
+    execution::get_env(std::declval<const Sender&>())));
 
 template <typename Sender, typename Receiver>
 auto bound_scheduler(const Sender& sender, const Receiver& receiver) noexcept {
@@ -849,6 +978,17 @@ struct SignatureReceiver {
   void set_stopped() noexcept {}
 };
 
+template <typename Env>
+struct SignatureEnvReceiver : SignatureReceiver {
+  void* op{nullptr};
+
+  Env get_env() const noexcept { return {}; }
+};
+
+template <typename Sender>
+using LetValueProbeScheduler = decltype(bound_scheduler(
+    std::declval<const Sender&>(), std::declval<const SignatureReceiver&>()));
+
 template <typename Fn, typename Signature>
 struct LetValueChild;
 
@@ -859,20 +999,37 @@ struct LetValueChild<Fn, set_value_t(Args...)> {
 
   template <typename Receiver>
   static constexpr bool kNothrow =
-      kNothrowStore<set_value_t(Args...)> &&
+      kNothrowDecayStore<Args...> &&
       std::is_nothrow_invocable_v<Fn, std::decay_t<Args>&...> &&
       noexcept(
           execution::connect(std::declval<Sender>(), std::declval<Receiver>()));
 };
 
-template <typename Fn, typename Source, typename... Values>
-auto let_value_signatures(Source, CompletionSignatures<Values...>)
+template <typename Scheduler, typename Token>
+using LetValueProbeReceiver =
+    SignatureEnvReceiver<ScheduledEnv<StopEnv<empty_env, Token>, Scheduler>>;
+
+template <typename Fn, typename Scheduler, typename Value>
+inline constexpr bool kNothrowLetValue =
+    LetValueChild<Fn, Value>::template kNothrow<SignatureReceiver> &&
+    LetValueChild<Fn, Value>::template kNothrow<
+        LetValueProbeReceiver<Scheduler, NeverStopToken>> &&
+    LetValueChild<Fn, Value>::template kNothrow<
+        LetValueProbeReceiver<Scheduler, std::stop_token>>;
+
+template <typename Sender, typename Fn, typename... Values>
+auto let_value_signatures(CompletionSignatures<Values...>)
     -> ConcatUniqueSignatures<
         typename LetValueChild<Fn, Values>::Signatures...,
-        ExtractErrorSignatures<Source>, ExtractStoppedSignatures<Source>,
+        ExtractErrorSignatures<SenderSignatures<Sender>>,
+        ExtractStoppedSignatures<SenderSignatures<Sender>>,
         ExceptionSignatureIf<
-            (!LetValueChild<Fn, Values>::template kNothrow<SignatureReceiver> ||
+            (!kNothrowLetValue<Fn, LetValueProbeScheduler<Sender>, Values> ||
              ...)>>;
+
+template <typename Sender, typename Fn>
+using LetValueSignatures = decltype(let_value_signatures<Sender, Fn>(
+    ExtractValueSignatures<SenderSignatures<Sender>>{}));
 
 template <typename Fn, typename Receiver, typename Signature>
 struct LetValueState;
@@ -959,6 +1116,12 @@ class LetValueOp : private Immovable {
     using Signature = set_value_t(Args && ...);
     using State = ChildState<Signature>;
     using Child = LetValueChild<Fn, Signature>;
+    static_assert(
+        Child::template kNothrow<ChildReceiver> ||
+            has_signature<set_error_t(std::exception_ptr)>(
+                LetValueSignatures<Sender, Fn>{}),
+        "let_value child connect can throw with the downstream receiver "
+        "environment, but the sender does not advertise exception_ptr");
     const bool stored = try_store(
         receiver_, [&]() noexcept(Child::template kNothrow<ChildReceiver>) {
           children_.template emplace<State>(std::move(fn_),
@@ -978,9 +1141,7 @@ class LetValueOp : private Immovable {
 template <typename Sender, typename Fn>
 struct LetValueSender {
   using sender_concept = sender_t;
-  using Source = SenderSignatures<Sender>;
-  using completion_signatures = decltype(let_value_signatures<Fn>(
-      Source{}, ExtractValueSignatures<Source>{}));
+  using completion_signatures = LetValueSignatures<Sender, Fn>;
   using value_tuple = FirstValueTuple<completion_signatures>;
 
   Sender sender;
@@ -1086,11 +1247,134 @@ inline constexpr bool kNothrowBulkFunction = false;
 
 template <typename Fn, typename... Args>
 inline constexpr bool kNothrowBulkFunction<Fn, set_value_t(Args...)> =
-    std::is_nothrow_invocable_v<Fn&, size_t, std::decay_t<Args>&...>;
+    std::is_nothrow_invocable_v<
+        Fn&, size_t, decltype(std::declval<StoredArg<Args&&>&>().borrow())...>;
 
 template <typename Fn, typename... Values>
 constexpr bool bulk_function_nothrow(CompletionSignatures<Values...>) noexcept {
   return (kNothrowBulkFunction<Fn, Values> && ...);
+}
+
+template <typename Scheduler>
+inline constexpr bool kIsCustomBulkScheduler =
+    !std::is_same_v<Scheduler, NoScheduler> && !kIsPoolScheduler<Scheduler> &&
+    requires(const Scheduler& scheduler) { execution::schedule(scheduler); };
+
+template <typename Op>
+struct BulkTileOpBox {
+  template <typename Factory>
+  explicit BulkTileOpBox(Factory&& factory) noexcept(
+      std::is_nothrow_invocable_v<Factory>)
+      : op(std::forward<Factory>(factory)()) {}
+
+  Op op;
+};
+
+template <typename T, typename From>
+inline constexpr bool kNothrowCopyIfSupported =
+    !std::is_constructible_v<T, From> ||
+    std::is_nothrow_constructible_v<T, From>;
+
+template <typename Arg>
+consteval bool nothrow_bulk_tile_error() {
+  if constexpr (std::is_lvalue_reference_v<Arg>) {
+    return true;
+  } else {
+    using Value = std::remove_cvref_t<Arg>;
+    return kNothrowStoreArg<Arg&&> && kNothrowCopyIfSupported<Value, Value&> &&
+           kNothrowCopyIfSupported<Value, const Value&> &&
+           kNothrowCopyIfSupported<Value, const Value&&> &&
+           kNothrowCopyIfSupported<Value, volatile Value&> &&
+           kNothrowCopyIfSupported<Value, volatile Value&&> &&
+           kNothrowCopyIfSupported<Value, const volatile Value&> &&
+           kNothrowCopyIfSupported<Value, const volatile Value&&>;
+  }
+}
+
+template <typename... Args>
+consteval bool nothrow_bulk_tile_errors(
+    CompletionSignatures<set_error_t(Args)...>) {
+  return (nothrow_bulk_tile_error<Args>() && ...);
+}
+
+template <typename Env>
+struct BulkTileProbeReceiver : SignatureEnvReceiver<Env> {
+  size_t tile_index{0};
+};
+
+template <typename Scheduler, bool = kIsCustomBulkScheduler<Scheduler>>
+struct BulkSchedule {
+  using Errors = CompletionSignatures<>;
+  static constexpr bool kNothrowSetup = true;
+  static constexpr bool kNothrowErrorStore = true;
+
+  template <typename, size_t>
+  using TileStorage = std::monostate;
+};
+
+template <typename Scheduler>
+struct BulkSchedule<Scheduler, true> {
+  using Sender =
+      decltype(execution::schedule(std::declval<const Scheduler&>()));
+  using Errors = ExtractErrorSignatures<SenderSignatures<Sender>>;
+
+  template <typename Receiver>
+  static constexpr bool kNothrowConnect = noexcept(
+      execution::connect(std::declval<Sender>(), std::declval<Receiver>()));
+
+  static constexpr bool kNothrowSetup =
+      noexcept(execution::schedule(std::declval<const Scheduler&>())) &&
+      kNothrowConnect<BulkTileProbeReceiver<empty_env>> &&
+      kNothrowConnect<
+          BulkTileProbeReceiver<StopEnv<empty_env, NeverStopToken>>> &&
+      kNothrowConnect<
+          BulkTileProbeReceiver<StopEnv<empty_env, std::stop_token>>> &&
+      kNothrowConnect<BulkTileProbeReceiver<SyncWaitEnv>>;
+  static constexpr bool kNothrowErrorStore = nothrow_bulk_tile_errors(Errors{});
+
+  template <typename Receiver>
+  using TileOp = decltype(execution::connect(std::declval<Sender>(),
+                                             std::declval<Receiver>()));
+
+  template <typename Receiver, size_t Size>
+  using TileStorage =
+      std::array<std::optional<BulkTileOpBox<TileOp<Receiver>>>, Size>;
+};
+
+template <typename Scheduler>
+inline constexpr bool kNothrowCustomSchedule =
+    BulkSchedule<Scheduler>::kNothrowSetup;
+
+template <typename Fn, typename Values, typename Scheduler>
+using BulkTileErrors = ConcatUniqueSignatures<
+    typename BulkSchedule<Scheduler>::Errors,
+    ExceptionSignatureIf<!bulk_function_nothrow<Fn>(Values{}) ||
+                         !BulkSchedule<Scheduler>::kNothrowErrorStore>>;
+
+template <typename Source, typename Fn, typename Scheduler,
+          typename Values = ExtractValueSignatures<Source>>
+using BulkSignatures = ConcatUniqueSignatures<
+    Values, ExtractErrorSignatures<Source>,
+    BulkTileErrors<Fn, Values, Scheduler>,
+    ExceptionSignatureIf<!nothrow_store(Values{}) ||
+                         !kNothrowCustomSchedule<Scheduler>>,
+    CompletionSignatures<set_stopped_t()>>;
+
+template <typename Error, typename Signatures>
+consteval auto bulk_tile_error_signature(Signatures) {
+  using Value = std::remove_cvref_t<Error>;
+  if constexpr (has_signature<set_error_t(Value)>(Signatures{})) {
+    return std::type_identity<set_error_t(Value)>{};
+  } else if constexpr (has_signature<set_error_t(Error&&)>(Signatures{})) {
+    return std::type_identity<set_error_t(Error&&)>{};
+  } else if constexpr (has_signature<set_error_t(Value&&)>(Signatures{})) {
+    return std::type_identity<set_error_t(Value&&)>{};
+  } else {
+    static_assert(std::is_lvalue_reference_v<Error> &&
+                      has_signature<set_error_t(const Value&)>(Signatures{}),
+                  "bulk tile emitted an unadvertised error type");
+    return std::type_identity<set_error_t(const Value&)>{};
+  }
 }
 
 template <typename Sender, typename Fn, typename Receiver, typename Scheduler>
@@ -1112,7 +1396,40 @@ class BulkOp : private Immovable {
                                                  UpstreamReceiver{{nullptr}}));
   using Token = std::decay_t<decltype(execution::get_stop_token(
       execution::get_env(std::declval<const Receiver&>())))>;
-  using Values = ExtractValueSignatures<SenderSignatures<Sender>>;
+  using Source = SenderSignatures<Sender>;
+  using Values = ExtractValueSignatures<Source>;
+  using Schedule = BulkSchedule<Scheduler>;
+  using Errors = BulkTileErrors<Fn, Values, Scheduler>;
+
+  struct CustomTileReceiver {
+    using receiver_concept = receiver_t;
+
+    BulkOp* op;
+    size_t tile_index;
+
+    ReceiverEnv<Receiver> get_env() const noexcept {
+      return execution::get_env(std::as_const(op->receiver_));
+    }
+
+    void set_value() noexcept {
+      op->run_custom_tile(tile_index);
+      op->release_ref();
+    }
+
+    template <typename Error>
+    void set_error(Error&& error) noexcept {
+      using Signature = typename decltype(bulk_tile_error_signature<Error>(
+          typename Schedule::Errors{}))::type;
+      op->template record_error<Signature>(std::forward<Error>(error));
+      op->release_ref();
+    }
+
+    void set_stopped() noexcept {
+      op->stopped_.store(true, std::memory_order_relaxed);
+      op->release_ref();
+    }
+  };
+
   static constexpr size_t kInlineTiles = 16;
   static constexpr size_t kMaxTiles = std::numeric_limits<size_t>::max() - 1;
 
@@ -1150,6 +1467,9 @@ class BulkOp : private Immovable {
                  [pool](TaskNode* node) noexcept { pool->enqueue_task(node); });
           return;
         }
+      } else if constexpr (kIsCustomBulkScheduler<Scheduler>) {
+        submit_custom();
+        return;
       }
 
       const auto& ctx = theta::detail::current_worker_context();
@@ -1163,6 +1483,43 @@ class BulkOp : private Immovable {
     }
     run_range(0, count_);
     complete();
+  }
+
+  void submit_custom() noexcept {
+    constexpr bool kNothrowSetup =
+        noexcept(execution::schedule(std::declval<const Scheduler&>())) &&
+        Schedule::template kNothrowConnect<CustomTileReceiver>;
+    static_assert(
+        kNothrowSetup || has_signature<set_error_t(std::exception_ptr)>(
+                             BulkSignatures<Source, Fn, Scheduler>{}),
+        "bulk tile setup can throw with the downstream receiver environment, "
+        "but the sender does not advertise exception_ptr");
+    const size_t num_tiles = std::min(count_, kInlineTiles);
+    const bool stored = try_store(receiver_, [&]() noexcept(kNothrowSetup) {
+      for (size_t i = 0; i < num_tiles; ++i) {
+        custom_tiles_[i].emplace([this, i]() noexcept(kNothrowSetup) {
+          return execution::connect(
+              execution::schedule(std::as_const(scheduler_)),
+              CustomTileReceiver{this, i});
+        });
+      }
+    });
+    if (!stored) return;
+
+    // Synchronous tile completions must leave the state alive through start.
+    remaining_refs_.store(num_tiles + 1, std::memory_order_relaxed);
+    for (size_t i = 0; i < num_tiles; ++i) {
+      execution::start(custom_tiles_[i]->op);
+    }
+    release_ref();
+  }
+
+  void run_custom_tile(size_t index) noexcept {
+    const size_t num_tiles = std::min(count_, kInlineTiles);
+    const size_t width = count_ / num_tiles;
+    const size_t extra = count_ % num_tiles;
+    const size_t first = index * width + std::min(index, extra);
+    run_range(first, first + width + static_cast<size_t>(index < extra));
   }
 
   template <typename Enqueue>
@@ -1223,25 +1580,43 @@ class BulkOp : private Immovable {
         [this, first, last](auto& completion) {
           if constexpr (!std::is_same_v<std::decay_t<decltype(completion)>,
                                         std::monostate>) {
-            std::apply(
-                [this, first, last](auto&... args) {
-                  if constexpr (std::is_nothrow_invocable_v<
-                                    Fn&, size_t, decltype(args)...>) {
-                    invoke_range(first, last, args...);
-                  } else {
-                    try {
-                      invoke_range(first, last, args...);
-                    } catch (...) {
-                      const std::lock_guard lock(error_mutex_);
-                      if (!error_) error_ = std::current_exception();
-                      stopped_.store(true, std::memory_order_relaxed);
-                    }
-                  }
-                },
-                completion.args);
+            completion.apply_lvalues([this, first, last](auto&... args) {
+              if constexpr (std::is_nothrow_invocable_v<Fn&, size_t,
+                                                        decltype(args)...>) {
+                invoke_range(first, last, args...);
+              } else {
+                try {
+                  invoke_range(first, last, args...);
+                } catch (...) {
+                  record_error<set_error_t(std::exception_ptr)>(
+                      std::current_exception());
+                }
+              }
+            });
           }
         },
         values_);
+  }
+
+  template <typename Signature, typename Error>
+  void record_error(Error&& error) noexcept {
+    using Completion = CompletionStorageFor<Signature>;
+    const std::lock_guard lock(error_mutex_);
+    if (error_.index() != 0) return;
+
+    if constexpr (std::is_nothrow_constructible_v<Completion, Error&&>) {
+      error_.template emplace<Completion>(std::forward<Error>(error));
+    } else {
+      static_assert(std::is_constructible_v<Completion, Error&&>,
+                    "bulk cannot store the advertised tile error");
+      using Exception = CompletionStorageFor<set_error_t(std::exception_ptr)>;
+      try {
+        error_.template emplace<Completion>(std::forward<Error>(error));
+      } catch (...) {
+        error_.template emplace<Exception>(std::current_exception());
+      }
+    }
+    stopped_.store(true, std::memory_order_relaxed);
   }
 
   void release_ref() noexcept {
@@ -1250,11 +1625,9 @@ class BulkOp : private Immovable {
   }
 
   void complete() noexcept {
-    if constexpr (!bulk_function_nothrow<Fn>(Values{})) {
-      if (error_) {
-        execution::set_error(std::move(receiver_), std::move(error_));
-        return;
-      }
+    if (error_.index() != 0) {
+      deliver_completion(error_, receiver_);
+      return;
     }
     if (stopped_.load(std::memory_order_relaxed) || token_.stop_requested()) {
       execution::set_stopped(std::move(receiver_));
@@ -1271,10 +1644,13 @@ class BulkOp : private Immovable {
   StoredCompletions<Values> values_;
   std::array<Tile, kInlineTiles> inline_tiles_{};
   std::unique_ptr<Tile[]> overflow_tiles_;
+  [[no_unique_address]]
+  typename Schedule::template TileStorage<CustomTileReceiver, kInlineTiles>
+      custom_tiles_{};
   std::atomic<size_t> remaining_refs_{0};
   std::atomic<bool> stopped_{false};
   theta::Mutex error_mutex_;
-  std::exception_ptr error_;
+  StoredCompletions<Errors> error_;
   UpstreamOp upstream_;
 };
 
@@ -1282,12 +1658,8 @@ template <typename Sender, typename Fn>
 struct BulkSender {
   using sender_concept = sender_t;
   using Source = SenderSignatures<Sender>;
-  using Values = ExtractValueSignatures<Source>;
-  using completion_signatures = ConcatUniqueSignatures<
-      Values, ExtractErrorSignatures<Source>,
-      ExceptionSignatureIf<!bulk_function_nothrow<Fn>(Values{}) ||
-                           !nothrow_store(Values{})>,
-      CompletionSignatures<set_stopped_t()>>;
+  using Scheduler = CompletionScheduler<Sender>;
+  using completion_signatures = BulkSignatures<Source, Fn, Scheduler>;
   using value_tuple = FirstValueTuple<completion_signatures>;
 
   Sender sender;
@@ -1392,10 +1764,35 @@ struct WhenAllValues<Sender, Rest...> {
       typename WhenAllValues<Rest...>::Type{}));
 };
 
+template <typename Signature>
+struct WhenAllValueStorage;
+
+template <typename... Args>
+struct WhenAllValueStorage<set_value_t(Args...)> {
+  using Type = std::tuple<std::decay_t<Args>...>;
+};
+
+template <typename Signature>
+using WhenAllValueStorageFor = typename WhenAllValueStorage<Signature>::Type;
+
+template <typename Signature>
+inline constexpr bool kNothrowWhenAllStore = kNothrowStore<Signature>;
+
+template <typename... Args>
+inline constexpr bool kNothrowWhenAllStore<set_value_t(Args...)> =
+    kNothrowDecayStore<Args...>;
+
+template <typename... Signatures>
+constexpr bool nothrow_when_all_store(
+    CompletionSignatures<Signatures...>) noexcept {
+  return (kNothrowWhenAllStore<Signatures> && ...);
+}
+
 template <typename... Senders>
 using WhenAllErrors = ConcatUniqueSignatures<
     ExtractErrorSignatures<SenderSignatures<Senders>>...,
-    ExceptionSignatureIf<(!nothrow_store(SenderSignatures<Senders>{}) || ...)>>;
+    ExceptionSignatureIf<(
+        !nothrow_when_all_store(SenderSignatures<Senders>{}) || ...)>>;
 
 template <typename Receiver, typename Indices, typename... Senders>
 class WhenAllOp;
@@ -1464,9 +1861,9 @@ class WhenAllOp<Receiver, std::index_sequence<Indices...>, Senders...>
  private:
   template <size_t Index, typename... Values>
   void store_value(Values&&... values) noexcept {
-    using Completion = StoredCompletion<set_value_t, Values&&...>;
+    using Completion = WhenAllValueStorageFor<set_value_t(Values && ...)>;
     auto& storage = std::get<Index>(values_);
-    if constexpr (kNothrowStore<set_value_t(Values && ...)>) {
+    if constexpr (kNothrowDecayStore<Values...>) {
       storage.template emplace<Completion>(std::forward<Values>(values)...);
     } else {
       try {
@@ -1513,7 +1910,7 @@ class WhenAllOp<Receiver, std::index_sequence<Indices...>, Senders...>
                            ...)) {
               auto values = std::tuple_cat(
                   std::apply([](auto&... args) { return std::tie(args...); },
-                             completions.args)...);
+                             completions)...);
               std::apply(
                   [this](auto&... args) {
                     execution::set_value(std::move(receiver_),
@@ -1540,8 +1937,8 @@ class WhenAllOp<Receiver, std::index_sequence<Indices...>, Senders...>
 
   Receiver receiver_;
   std::stop_source stop_source_;
-  std::tuple<
-      StoredCompletions<ExtractValueSignatures<SenderSignatures<Senders>>>...>
+  std::tuple<decltype(completion_storage<WhenAllValueStorageFor>(
+      ExtractValueSignatures<SenderSignatures<Senders>>{}))...>
       values_;
   theta::Mutex error_mutex_;
   StoredCompletions<WhenAllErrors<Senders...>> error_;
@@ -1595,12 +1992,6 @@ struct SyncWaitState {
     done = true;
     cv.notify_one();
   }
-};
-
-struct SyncWaitEnv {
-  std::stop_token token;
-
-  auto get_stop_token() const noexcept { return token; }
 };
 
 template <typename Value>
@@ -1733,16 +2124,21 @@ template <typename Sender>
 auto sync_wait(Sender&& sender, std::stop_token token = {}) {
   using Value = typename detail::WaitValue<detail::SenderValues<Sender>>::Type;
   detail::SyncWaitState<Value> state;
-  auto op =
-      execution::connect(std::forward<Sender>(sender),
-                         detail::SyncWaitReceiver<Value>{&state, {token}});
+  const auto context = theta::detail::current_worker_context();
+  const void* origin_pool = context.pool;
+  auto op = execution::connect(
+      std::forward<Sender>(sender),
+      detail::SyncWaitReceiver<Value>{&state, {token, origin_pool}});
   execution::start(op);
 
-  const auto context = theta::detail::current_worker_context();
+  theta::detail::SyncWaiterNode waiter{&state.mutex, &state.cv, nullptr};
   std::unique_lock lock(state.mutex);
   const bool use_hook = !state.done && context.on_sync_wait_enter != nullptr;
   if (use_hook) {
     lock.unlock();
+    if (context.register_sync_waiter != nullptr) {
+      context.register_sync_waiter(context.hook_ctx, &waiter, true);
+    }
     context.on_sync_wait_enter(context.hook_ctx);
     lock.lock();
   }
@@ -1756,8 +2152,13 @@ auto sync_wait(Sender&& sender, std::stop_token token = {}) {
     theta::detail::wait_with_lock(state.cv, lock);
   }
   lock.unlock();
-  if (use_hook && context.on_sync_wait_exit != nullptr) {
-    context.on_sync_wait_exit(context.hook_ctx);
+  if (use_hook) {
+    if (context.on_sync_wait_exit != nullptr) {
+      context.on_sync_wait_exit(context.hook_ctx);
+    }
+    if (context.register_sync_waiter != nullptr) {
+      context.register_sync_waiter(context.hook_ctx, &waiter, false);
+    }
   }
   if (state.error) std::rethrow_exception(state.error);
   return std::move(state.value);
