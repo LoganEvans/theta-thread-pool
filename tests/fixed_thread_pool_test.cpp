@@ -97,6 +97,357 @@ struct InlinePool {
   }
 };
 
+struct PoolManualCompletion {
+  void* operation{nullptr};
+  void (*deliver)(void*) noexcept {nullptr};
+
+  void complete() const noexcept { deliver(operation); }
+};
+
+struct PoolManualSender {
+  using sender_concept = ex::sender_t;
+  using value_tuple = std::tuple<>;
+  using completion_signatures = ex::CompletionSignatures<ex::set_value_t()>;
+
+  PoolManualCompletion* completion;
+
+  template <typename Receiver>
+  struct Op {
+    using operation_state_concept = ex::operation_state_t;
+
+    Receiver receiver;
+    PoolManualCompletion* completion;
+
+    void start() noexcept {
+      *completion = {
+          this, [](void* operation) noexcept {
+            ex::set_value(std::move(static_cast<Op*>(operation)->receiver));
+          }};
+    }
+  };
+
+  template <typename Receiver>
+  auto connect(Receiver receiver) const
+      noexcept(std::is_nothrow_move_constructible_v<Receiver>) {
+    return Op<Receiver>{std::move(receiver), completion};
+  }
+};
+
+struct EmergencyClaimGates {
+  std::latch claim_paused{1};
+  std::latch resume_claim{1};
+  std::latch drainer_idle{1};
+  std::latch resume_drainer{1};
+  std::atomic<bool> first_ran{false};
+};
+
+struct FixedPoolRaceEvents {
+  using Event = theta::detail::FixedPoolTestEvent;
+
+  static inline FixedPoolRaceEvents* active{nullptr};
+
+  FixedPoolRaceEvents(const theta::FixedThreadPool& pool,
+                      EmergencyClaimGates* gates = nullptr) noexcept
+      : identity(pool.pool_identity()),
+        emergency(gates),
+        original(theta::detail::fixed_pool_faults_for_test()) {
+    active = this;
+    auto faults = original;
+    faults.on_event = &on_event;
+    if (gates != nullptr) faults.on_before_emergency_claim = &before_claim;
+    theta::detail::set_fixed_pool_faults_for_test(faults);
+  }
+
+  FixedPoolRaceEvents(const FixedPoolRaceEvents&) = delete;
+  FixedPoolRaceEvents& operator=(const FixedPoolRaceEvents&) = delete;
+
+  ~FixedPoolRaceEvents() {
+    theta::detail::set_fixed_pool_faults_for_test(original);
+    active = nullptr;
+  }
+
+  static void before_claim() noexcept {
+    if (theta::detail::current_worker_context().pool != active->identity) {
+      return;
+    }
+    auto& gates = *active->emergency;
+    if (!gates.claim_paused.try_wait()) {
+      gates.claim_paused.count_down();
+      gates.resume_claim.wait();
+    }
+  }
+
+  static void on_event(Event event) noexcept {
+    if (theta::detail::current_worker_context().pool != active->identity) {
+      return;
+    }
+    auto& probe = *active;
+    switch (event) {
+      case Event::kSyncWaitEntered:
+        ++probe.sync_wait_entries;
+        break;
+      case Event::kParkProbe:
+        probe.completed_at_park.store(probe.completed.load());
+        break;
+      case Event::kHelperParking:
+        ++probe.helper_parks;
+        break;
+      case Event::kEligibleHelperParking:
+        ++probe.eligible_helper_parks;
+        break;
+      case Event::kWorkerIdleWithEmergency:
+        if (auto* gates = probe.emergency; gates != nullptr &&
+                                           gates->first_ran.load() &&
+                                           !gates->drainer_idle.try_wait()) {
+          gates->drainer_idle.count_down();
+          gates->resume_drainer.wait();
+        }
+        break;
+      case Event::kEmergencyDeferred:
+        probe.deferred.store(true);
+        break;
+    }
+  }
+
+  static void fail_overflow_thread() noexcept {
+    auto faults = theta::detail::fixed_pool_faults_for_test();
+    faults.fail_overflow_thread = true;
+    theta::detail::set_fixed_pool_faults_for_test(faults);
+  }
+
+  const void* const identity;
+  EmergencyClaimGates* const emergency;
+  const theta::detail::FixedPoolFaultConfig original;
+  std::atomic<size_t> sync_wait_entries{0};
+  std::atomic<size_t> completed{0};
+  std::atomic<size_t> completed_at_park{0};
+  std::atomic<size_t> helper_parks{0};
+  std::atomic<size_t> eligible_helper_parks{0};
+  std::atomic<bool> deferred{false};
+};
+
+template <typename Predicate>
+bool wait_for_pool_event(Predicate ready) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+TEST(FixedThreadPool, SpawnFailureWakesParkedSyncWait) {
+  PoolManualCompletion completion;
+  std::optional<std::monostate> result;
+  std::atomic<bool> returned{false};
+  std::atomic_flag released;
+  std::latch release_publisher{1};
+  const auto release = [&] {
+    if (!released.test_and_set()) release_publisher.count_down();
+  };
+  theta::FixedThreadPool pool(2);
+  FixedPoolRaceEvents probe(pool);
+  pool.post([&] {
+    result = ex::sync_wait(PoolManualSender{&completion} |
+                           ex::continues_on(pool.scheduler()));
+    release();
+    returned.store(true);
+  });
+
+  const bool entered =
+      wait_for_pool_event([&] { return probe.sync_wait_entries.load() != 0; });
+  EXPECT_TRUE(entered);
+  if (!entered) {
+    pool.request_stop();
+  } else {
+    FixedPoolRaceEvents::fail_overflow_thread();
+  }
+  pool.post([&] {
+    completion.complete();
+    release_publisher.wait();
+  });
+
+  EXPECT_TRUE(wait_for_pool_event([&] { return returned.load(); }));
+  release();
+  pool.join();
+  EXPECT_EQ(result, std::optional{std::monostate{}});
+}
+
+TEST(FixedThreadPool, ExternalPublicationRacesWorkerPark) {
+  constexpr size_t kIterations = 1500;
+  theta::FixedThreadPool pool(1);
+  FixedPoolRaceEvents probe(pool);
+  for (size_t i = 0; i < kIterations; ++i) {
+    const bool parked = wait_for_pool_event(
+        [&] { return probe.completed_at_park.load() == i; });
+    EXPECT_TRUE(parked) << i;
+    if (!parked) break;
+    pool.post([&] { ++probe.completed; });
+  }
+  EXPECT_TRUE(wait_for_pool_event(
+      [&] { return probe.completed_at_park.load() == kIterations; }));
+  pool.request_stop();
+  pool.join();
+  EXPECT_EQ(probe.completed.load(), kIterations);
+}
+
+TEST(FixedThreadPool, CrossPoolSyncWaitKeepsExternalTasksOnPrimary) {
+  for (const bool fail_thread : std::array{false, true}) {
+    SCOPED_TRACE(fail_thread);
+    std::latch release_source{1};
+    std::optional<int> result;
+    std::atomic<bool> primary_finished{false};
+    std::atomic<size_t> external_runs{0};
+    theta::FixedThreadPool pool_a(1);
+    theta::FixedThreadPool pool_b(1);
+    FixedPoolRaceEvents probe(pool_a);
+
+    pool_b.post([&] { release_source.wait(); });
+    pool_a.post([&] {
+      result =
+          ex::sync_wait(ex::starts_on(pool_b.scheduler(), ex::just(21)) |
+                        ex::continues_on(pool_a.scheduler()) |
+                        ex::then([](int value) noexcept { return value * 2; }));
+      primary_finished.store(true);
+    });
+
+    EXPECT_TRUE(wait_for_pool_event(
+        [&] { return probe.sync_wait_entries.load() != 0; }));
+    if (fail_thread) FixedPoolRaceEvents::fail_overflow_thread();
+    for (size_t i = 0; i < 2; ++i) {
+      pool_a.post([&] {
+        EXPECT_TRUE(primary_finished.load());
+        ++external_runs;
+      });
+    }
+    release_source.count_down();
+    pool_b.join();
+    EXPECT_TRUE(wait_for_pool_event([&] { return primary_finished.load(); }));
+    pool_a.join();
+    EXPECT_EQ(result, std::optional{42});
+    EXPECT_EQ(external_runs.load(), 2U);
+  }
+}
+
+TEST(FixedThreadPool, EmergencyClaimDefersToIdlePrimaryWithHelperParked) {
+  EmergencyClaimGates gates;
+  PoolManualCompletion completion;
+  std::latch publish{1};
+  std::latch allow_drain{1};
+  std::latch release_helper{1};
+  std::atomic<bool> publisher_running{false};
+  std::atomic<bool> helper_running{false};
+  std::thread::id drainer;
+  std::thread::id second_executor;
+  theta::FixedThreadPool pool(2);
+  FixedPoolRaceEvents probe(pool, &gates);
+
+  pool.post([&] {
+    drainer = std::this_thread::get_id();
+    publisher_running.store(true);
+    publish.wait();
+    if (helper_running.load()) {
+      pool.enqueue_continuation(theta::detail::make_detached_task(
+          [&] { gates.first_ran.store(true); }));
+      completion.complete();
+      allow_drain.wait();
+    }
+  });
+  EXPECT_TRUE(wait_for_pool_event([&] { return publisher_running.load(); }));
+
+  pool.post([&] {
+    auto hold_helper =
+        ex::starts_on(pool.scheduler(), ex::just() | ex::then([&]() noexcept {
+                                          helper_running.store(true);
+                                          release_helper.wait();
+                                        }));
+    auto second = PoolManualSender{&completion} |
+                  ex::continues_on(pool.scheduler()) | ex::then([&]() noexcept {
+                    second_executor = std::this_thread::get_id();
+                  });
+    EXPECT_TRUE(
+        ex::sync_wait(ex::when_all(std::move(hold_helper), std::move(second))));
+  });
+
+  const bool helper_started =
+      wait_for_pool_event([&] { return helper_running.load(); });
+  EXPECT_TRUE(helper_started);
+  FixedPoolRaceEvents::fail_overflow_thread();
+  publish.count_down();
+  EXPECT_TRUE(
+      wait_for_pool_event([&] { return gates.claim_paused.try_wait(); }));
+  allow_drain.count_down();
+  EXPECT_TRUE(
+      wait_for_pool_event([&] { return gates.drainer_idle.try_wait(); }));
+  release_helper.count_down();
+  EXPECT_TRUE(
+      wait_for_pool_event([&] { return probe.helper_parks.load() != 0; }));
+  gates.resume_claim.count_down();
+  EXPECT_TRUE(wait_for_pool_event([&] { return probe.deferred.load(); }));
+  gates.resume_drainer.count_down();
+  pool.join();
+
+  EXPECT_TRUE(gates.first_ran.load());
+  EXPECT_EQ(second_executor, drainer);
+}
+
+TEST(FixedThreadPool, EligibleOverflowHelperLeavesBothExternalQueuesAlone) {
+  PoolManualCompletion completion;
+  std::atomic<size_t> helper_park_baseline{0};
+  std::atomic<size_t> external_runs{0};
+  std::atomic<bool> primary_finished{false};
+  theta::FixedThreadPool pool(1);
+  FixedPoolRaceEvents probe(pool);
+
+  pool.post([&] {
+    EXPECT_EQ(ex::sync_wait(ex::starts_on(pool.scheduler(), ex::just(21))),
+              std::optional{21});
+
+    const auto external = [&] {
+      EXPECT_TRUE(primary_finished.load());
+      ++external_runs;
+    };
+    pool.post(external);
+    auto faults = theta::detail::fixed_pool_faults_for_test();
+    faults.fail_queue_push = true;
+    theta::detail::set_fixed_pool_faults_for_test(faults);
+    pool.post(external);
+    faults.fail_queue_push = false;
+    theta::detail::set_fixed_pool_faults_for_test(faults);
+
+    helper_park_baseline.store(probe.eligible_helper_parks.load());
+    EXPECT_TRUE(ex::sync_wait(PoolManualSender{&completion}));
+    EXPECT_EQ(external_runs.load(), 0U);
+    primary_finished.store(true);
+  });
+
+  EXPECT_TRUE(
+      wait_for_pool_event([&] { return probe.sync_wait_entries.load() >= 2; }));
+  EXPECT_TRUE(wait_for_pool_event([&] {
+    return probe.eligible_helper_parks.load() > helper_park_baseline.load();
+  }));
+  EXPECT_EQ(external_runs.load(), 0U);
+  completion.complete();
+  pool.join();
+  EXPECT_EQ(external_runs.load(), 2U);
+}
+
+TEST(FixedThreadPool, OriginContinuationIsStoppedAfterJoin) {
+  struct OriginReceiver : SignalReceiver {
+    const void* pool;
+    auto get_env() const noexcept { return ex::detail::SyncWaitEnv{{}, pool}; }
+  };
+
+  theta::FixedThreadPool pool(1);
+  pool.join();
+  Signal signal = Signal::kNone;
+  auto op = ex::connect(ex::schedule(pool.scheduler()),
+                        OriginReceiver{{&signal}, pool.pool_identity()});
+  ex::start(op);
+  EXPECT_EQ(signal, Signal::kStopped);
+}
+
 struct ErrorCodeSender {
   using sender_concept = ex::sender_t;
   using value_tuple = std::tuple<int>;

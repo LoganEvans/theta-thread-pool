@@ -37,6 +37,16 @@ namespace {
 std::atomic<bool> g_membarrier_active{false};
 std::atomic<uint64_t> g_fork_epoch{1};
 std::atomic<uint8_t> g_fixed_pool_fault_bits{0};
+std::atomic<decltype(FixedPoolFaultConfig::on_before_emergency_claim)>
+    g_before_emergency_claim{nullptr};
+std::atomic<decltype(FixedPoolFaultConfig::on_event)> g_fixed_pool_event{
+    nullptr};
+
+void emit_fixed_pool_test_event(FixedPoolTestEvent event) noexcept {
+  if (const auto hook = g_fixed_pool_event.load(std::memory_order_acquire)) {
+    hook(event);
+  }
+}
 
 constexpr uint8_t kFaultFailQueuePush = uint8_t{1} << 0;
 constexpr uint8_t kFaultFailOverflowAlloc = uint8_t{1} << 1;
@@ -313,6 +323,9 @@ void set_fixed_pool_faults_for_test(FixedPoolFaultConfig config) noexcept {
   if (config.fail_queue_push) bits |= kFaultFailQueuePush;
   if (config.fail_overflow_alloc) bits |= kFaultFailOverflowAlloc;
   if (config.fail_overflow_thread) bits |= kFaultFailOverflowThread;
+  g_before_emergency_claim.store(config.on_before_emergency_claim,
+                                 std::memory_order_release);
+  g_fixed_pool_event.store(config.on_event, std::memory_order_release);
   g_fixed_pool_fault_bits.store(bits, std::memory_order_release);
 }
 
@@ -322,6 +335,9 @@ FixedPoolFaultConfig fixed_pool_faults_for_test() noexcept {
       .fail_queue_push = (bits & kFaultFailQueuePush) != 0,
       .fail_overflow_alloc = (bits & kFaultFailOverflowAlloc) != 0,
       .fail_overflow_thread = (bits & kFaultFailOverflowThread) != 0,
+      .on_before_emergency_claim =
+          g_before_emergency_claim.load(std::memory_order_acquire),
+      .on_event = g_fixed_pool_event.load(std::memory_order_acquire),
   };
 }
 
@@ -393,7 +409,7 @@ FixedThreadPool::~FixedThreadPool() {
 }
 
 void FixedThreadPool::enqueue_task(TaskNode* node) noexcept {
-  state_->enqueue_task(node);
+  state_->enqueue_external(node);
 }
 
 void FixedThreadPool::request_stop() noexcept { state_->request_stop(); }
@@ -406,7 +422,8 @@ void FixedThreadPool::join() noexcept {
 bool FixedThreadPool::State::admit(bool internal) noexcept {
   auto state = work_state.load(std::memory_order_relaxed);
   do {
-    if ((state & kStopping) != 0 || ((state & kDraining) != 0 && !internal) ||
+    if ((state & (kStopping | kExited)) != 0 ||
+        ((state & kDraining) != 0 && !internal) ||
         (state & kWorkMask) == kWorkMask) {
       return false;
     }
@@ -414,54 +431,51 @@ bool FixedThreadPool::State::admit(bool internal) noexcept {
   return true;
 }
 
-void FixedThreadPool::State::enqueue_task(TaskNode* node) noexcept {
-  const bool internal = detail::is_in_pool(this);
+void FixedThreadPool::State::enqueue_external(TaskNode* node) noexcept {
+  enqueue(node, false, detail::is_in_pool(this));
+}
+
+void FixedThreadPool::State::enqueue_continuation(TaskNode* node) noexcept {
+  enqueue(node, true, true);
+}
+
+void FixedThreadPool::State::enqueue(TaskNode* node, bool continuation,
+                                     bool internal) noexcept {
   if (!admit(internal)) {
     node->execute(node, TaskRunMode::kShutdownStop);
     return;
   }
 
+  auto& pending = continuation ? pending_cont : pending_ext;
   bool published = false;
-  if (!detail::fixed_pool_faults_for_test().fail_queue_push) {
+  if ((detail::g_fixed_pool_fault_bits.load(std::memory_order_acquire) &
+       detail::kFaultFailQueuePush) == 0) {
     try {
-      auto& queue = internal ? continuation_queue : external_queue;
+      auto& queue = continuation ? continuation_queue : external_queue;
       published = push_task(queue, node);
     } catch (...) {
-      // Queue allocation failed; fall back to the intrusive FIFO.
-      published = false;
+      // Queue allocation failed. Publish in the intrusive FIFO.
     }
   }
   if (!published) {
     const std::lock_guard lock(wake_mutex);
+    auto*& head = continuation ? cont_fallback_head : ext_fallback_head;
+    auto*& tail = continuation ? cont_fallback_tail : ext_fallback_tail;
+    auto& count = continuation ? cont_fallback_count : ext_fallback_count;
     node->next = nullptr;
-    if (internal) {
-      if (cont_fallback_tail != nullptr) {
-        cont_fallback_tail->next = node;
-      } else {
-        cont_fallback_head = node;
-      }
-      cont_fallback_tail = node;
-      cont_fallback_count.fetch_add(1, std::memory_order_release);
-      pending_cont.fetch_add(1, std::memory_order_release);
+    if (tail == nullptr) {
+      head = node;
     } else {
-      if (ext_fallback_tail != nullptr) {
-        ext_fallback_tail->next = node;
-      } else {
-        ext_fallback_head = node;
-      }
-      ext_fallback_tail = node;
-      ext_fallback_count.fetch_add(1, std::memory_order_release);
-      pending_ext.fetch_add(1, std::memory_order_release);
+      tail->next = node;
     }
+    tail = node;
+    count.fetch_add(1, std::memory_order_release);
+    pending.fetch_add(1, std::memory_order_seq_cst);
     notify_work_locked();
     return;
   }
 
-  if (internal) {
-    pending_cont.fetch_add(1, std::memory_order_seq_cst);
-  } else {
-    pending_ext.fetch_add(1, std::memory_order_seq_cst);
-  }
+  pending.fetch_add(1, std::memory_order_seq_cst);
   notify_work();
 }
 
@@ -478,6 +492,10 @@ void FixedThreadPool::State::notify_work() noexcept {
 
 void FixedThreadPool::State::notify_work_locked() noexcept {
   spawn_overflow_if_needed_locked();
+  notify_workers_locked();
+}
+
+void FixedThreadPool::State::notify_workers_locked() noexcept {
   if (overflow_count.load(std::memory_order_relaxed) == 0 &&
       (work_state.load(std::memory_order_acquire) & kDraining) == 0) {
     wake_cv.notify_one();
@@ -486,9 +504,16 @@ void FixedThreadPool::State::notify_work_locked() noexcept {
   }
 }
 
-bool FixedThreadPool::State::drained() const noexcept {
-  const auto state = work_state.load();
-  return (state & kDraining) != 0 && (state & kWorkMask) == 0;
+bool FixedThreadPool::State::seal_if_drained() noexcept {
+  auto state = work_state.load();
+  while ((state & kDraining) != 0 && (state & kWorkMask) == 0) {
+    // Seal admission in the same atomic operation that observes zero work.
+    if ((state & kExited) != 0 ||
+        work_state.compare_exchange_weak(state, state | kExited)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void FixedThreadPool::State::finish_task() noexcept {
@@ -569,6 +594,8 @@ void FixedThreadPool::State::sync_wait_enter(void* context) noexcept {
   }
   state.spawn_overflow_if_needed_locked();
   state.wake_cv.notify_all();
+  detail::emit_fixed_pool_test_event(
+      detail::FixedPoolTestEvent::kSyncWaitEntered);
 }
 
 void FixedThreadPool::State::sync_wait_exit(void* context) noexcept {
@@ -580,22 +607,55 @@ void FixedThreadPool::State::sync_wait_exit(void* context) noexcept {
   }
 }
 
+void FixedThreadPool::State::register_sync_waiter(
+    void* context, detail::SyncWaiterNode* waiter, bool enter) noexcept {
+  auto& state = *static_cast<WaitHook*>(context)->state;
+  const std::lock_guard lock(state.wake_mutex);
+  if (enter) {
+    waiter->next = state.sync_waiters_head;
+    state.sync_waiters_head = waiter;
+    return;
+  }
+
+  auto** link = &state.sync_waiters_head;
+  while (*link != waiter) link = &(*link)->next;
+  *link = waiter->next;
+  waiter->next = nullptr;
+}
+
+void FixedThreadPool::State::wake_sync_waiters_locked() noexcept {
+  for (auto* waiter = sync_waiters_head; waiter != nullptr;
+       waiter = waiter->next) {
+    {
+      const std::lock_guard lock(*waiter->mutex);
+    }
+    waiter->cv->notify_all();
+  }
+}
+
 bool FixedThreadPool::State::emergency_drive_step(void* context) noexcept {
-  const auto& hook = *static_cast<const WaitHook*>(context);
-  auto& state = *hook.state;
-  if (!state.overflow_spawn_failed.load(std::memory_order_relaxed)) {
-    return false;
+  auto& state = *static_cast<const WaitHook*>(context)->state;
+  if (state.emergency_count.load(std::memory_order_acquire) == 0) return false;
+  if (const auto hook =
+          detail::g_before_emergency_claim.load(std::memory_order_acquire)) {
+    hook();
   }
-  if (state.pending_cont.load(std::memory_order_acquire) == 0) {
-    return false;
+
+  TaskNode* node = nullptr;
+  {
+    const std::lock_guard lock(state.wake_mutex);
+    if (state.emergency_head == nullptr) return false;
+    const size_t total = state.num_threads +
+                         state.overflow_count.load(std::memory_order_relaxed);
+    if (state.parked_workers.load(std::memory_order_seq_cst) != 0 ||
+        state.busy_workers.load(std::memory_order_seq_cst) < total) {
+      state.notify_workers_locked();
+      detail::emit_fixed_pool_test_event(
+          detail::FixedPoolTestEvent::kEmergencyDeferred);
+      return false;
+    }
+    node = state.pop_emergency_locked();
   }
-  const size_t total =
-      state.num_threads + state.overflow_count.load(std::memory_order_acquire);
-  if (state.busy_workers.load(std::memory_order_acquire) < total) {
-    return false;
-  }
-  auto* node = state.try_take_continuation(false);
-  if (node == nullptr) return false;
 
   const auto mode =
       (state.work_state.load(std::memory_order_acquire) & kStopping) != 0
@@ -608,17 +668,21 @@ bool FixedThreadPool::State::emergency_drive_step(void* context) noexcept {
 
 void FixedThreadPool::State::enqueue_on_pool(const void* pool,
                                              TaskNode* node) noexcept {
-  static_cast<State*>(const_cast<void*>(pool))->enqueue_task(node);
+  static_cast<State*>(const_cast<void*>(pool))->enqueue_continuation(node);
 }
 
 void FixedThreadPool::State::spawn_overflow_if_needed_locked() noexcept {
   if (blocked_in_sync_wait.load(std::memory_order_acquire) == 0 ||
-      pending_cont.load(std::memory_order_acquire) == 0) {
+      parked_workers.load(std::memory_order_seq_cst) != 0) {
     return;
   }
   const size_t helpers = overflow_count.load(std::memory_order_relaxed);
   const size_t total = num_threads + helpers;
-  if (busy_workers.load(std::memory_order_acquire) < total) return;
+  if (busy_workers.load(std::memory_order_seq_cst) < total) return;
+  if (pending_cont.load(std::memory_order_seq_cst) == 0) {
+    if (emergency_head != nullptr) wake_sync_waiters_locked();
+    return;
+  }
 
   const auto index = total;
   try {
@@ -644,8 +708,18 @@ void FixedThreadPool::State::spawn_overflow_if_needed_locked() noexcept {
       overflow_count.fetch_add(1, std::memory_order_release);
     }
   } catch (...) {
-    overflow_spawn_failed.store(true, std::memory_order_release);
+    while (auto* node = pop_non_emergency_continuation_locked()) {
+      node->next = nullptr;
+      if (emergency_tail == nullptr) {
+        emergency_head = node;
+      } else {
+        emergency_tail->next = node;
+      }
+      emergency_tail = node;
+      emergency_count.fetch_add(1, std::memory_order_release);
+    }
     wake_cv.notify_all();
+    wake_sync_waiters_locked();
   }
 }
 
@@ -678,18 +752,33 @@ TaskNode* FixedThreadPool::State::try_pop_fallback(
   return pop_fallback_locked(continuation);
 }
 
-TaskNode* FixedThreadPool::State::try_take_continuation(
-    bool wake_mutex_held) noexcept {
-  auto pending = pending_cont.load(std::memory_order_acquire);
+TaskNode* FixedThreadPool::State::pop_emergency_locked() noexcept {
+  auto* node = emergency_head;
+  if (node == nullptr) return nullptr;
+  emergency_head = node->next;
+  if (emergency_head == nullptr) emergency_tail = nullptr;
+  node->next = nullptr;
+  emergency_count.fetch_sub(1, std::memory_order_release);
+  return node;
+}
+
+TaskNode* FixedThreadPool::State::try_take_queued_task(
+    bool continuation, bool wake_mutex_held) noexcept {
+  auto& count = continuation ? pending_cont : pending_ext;
+  auto& queue = continuation ? continuation_queue : external_queue;
+  // Pair the parked increment and this load with publication and its check
+  // of parked_workers in the sequentially consistent order.
+  auto pending = count.load(std::memory_order_seq_cst);
   while (pending != 0) {
-    if (pending_cont.compare_exchange_weak(pending, pending - 1,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire)) {
-      // Each credit represents a completed publication. A consumer may
-      // encounter a producer still publishing an earlier queue entry.
+    if (count.compare_exchange_weak(pending, pending - 1,
+                                    std::memory_order_acq_rel,
+                                    std::memory_order_acquire)) {
+      // A credit covers a published node even if an earlier slot is pending.
       for (;;) {
-        if (auto* node = pop_task(continuation_queue)) return node;
-        if (auto* node = try_pop_fallback(true, wake_mutex_held)) return node;
+        if (auto* node = pop_task(queue)) return node;
+        if (auto* node = try_pop_fallback(continuation, wake_mutex_held)) {
+          return node;
+        }
         std::this_thread::yield();
       }
     }
@@ -697,21 +786,27 @@ TaskNode* FixedThreadPool::State::try_take_continuation(
   return nullptr;
 }
 
-TaskNode* FixedThreadPool::State::try_take_external(
+TaskNode*
+FixedThreadPool::State::pop_non_emergency_continuation_locked() noexcept {
+  return try_take_queued_task(true, true);
+}
+
+TaskNode* FixedThreadPool::State::try_take_continuation(
     bool wake_mutex_held) noexcept {
-  auto pending = pending_ext.load(std::memory_order_acquire);
-  while (pending != 0) {
-    if (pending_ext.compare_exchange_weak(pending, pending - 1,
-                                          std::memory_order_acq_rel,
-                                          std::memory_order_acquire)) {
-      for (;;) {
-        if (auto* node = pop_task(external_queue)) return node;
-        if (auto* node = try_pop_fallback(false, wake_mutex_held)) return node;
-        std::this_thread::yield();
-      }
+  if (emergency_count.load(std::memory_order_acquire) != 0) {
+    if (wake_mutex_held) {
+      if (auto* node = pop_emergency_locked()) return node;
+    } else {
+      const std::lock_guard lock(wake_mutex);
+      if (auto* node = pop_emergency_locked()) return node;
     }
   }
-  return nullptr;
+  return try_take_queued_task(true, wake_mutex_held);
+}
+
+TaskNode* FixedThreadPool::State::try_take_external(
+    bool wake_mutex_held) noexcept {
+  return try_take_queued_task(false, wake_mutex_held);
 }
 
 TaskNode* FixedThreadPool::State::try_take_task(bool overflow,
@@ -724,15 +819,22 @@ TaskNode* FixedThreadPool::State::try_take_task(bool overflow,
 TaskNode* FixedThreadPool::State::wait_for_task(bool overflow) noexcept {
   std::unique_lock lock(wake_mutex);
   parked_workers.fetch_add(1, std::memory_order_seq_cst);
+  detail::emit_fixed_pool_test_event(detail::FixedPoolTestEvent::kParkProbe);
   TaskNode* node = nullptr;
-  while (!drained()) {
-    if (can_take_work(overflow)) {
+  while (!seal_if_drained()) {
+    const bool eligible = can_take_work(overflow);
+    if (eligible) {
       node = try_take_task(overflow, true);
       if (node != nullptr) {
-        busy_workers.fetch_add(1, std::memory_order_release);
-        if (!overflow) busy_primary.fetch_add(1, std::memory_order_release);
+        if (!overflow) busy_primary.fetch_add(1, std::memory_order_seq_cst);
+        busy_workers.fetch_add(1, std::memory_order_seq_cst);
         break;
       }
+    }
+    if (overflow) {
+      detail::emit_fixed_pool_test_event(
+          eligible ? detail::FixedPoolTestEvent::kEligibleHelperParking
+                   : detail::FixedPoolTestEvent::kHelperParking);
     }
     detail::wait_with_lock(wake_cv, lock);
   }
@@ -747,29 +849,31 @@ void FixedThreadPool::State::run_worker(size_t index, bool overflow) noexcept {
   const uint64_t pi_tok = detail::register_worker_pi_thread();
   slot.bind_thread(detail::current_tid(), pi_tok);
 
-  WaitHook hook{this, overflow};
+  WaitHook hook{this};
   const auto worker_index = static_cast<uint32_t>(
       std::min<size_t>(index, std::numeric_limits<uint32_t>::max()));
   const detail::WorkerContextGuard context(
       {this, worker_index, &hook, &sync_wait_enter, &sync_wait_exit,
-       &emergency_drive_step, num_threads, &enqueue_on_pool});
+       &emergency_drive_step, num_threads, &enqueue_on_pool,
+       &register_sync_waiter});
 
   for (;;) {
-    TaskNode* node = nullptr;
-    if (can_take_work(overflow) &&
-        (pending_cont.load(std::memory_order_acquire) != 0 ||
-         (!overflow && pending_ext.load(std::memory_order_acquire) != 0))) {
-      busy_workers.fetch_add(1, std::memory_order_seq_cst);
-      if (!overflow) busy_primary.fetch_add(1, std::memory_order_seq_cst);
-      node = try_take_task(overflow, false);
-      if (node == nullptr) {
-        if (!overflow) busy_primary.fetch_sub(1, std::memory_order_release);
-        busy_workers.fetch_sub(1, std::memory_order_release);
-      }
-    }
+    auto* node =
+        can_take_work(overflow) ? try_take_task(overflow, false) : nullptr;
     if (node == nullptr) {
       node = wait_for_task(overflow);
       if (node == nullptr) return;
+    } else {
+      if (!overflow) busy_primary.fetch_add(1, std::memory_order_seq_cst);
+      busy_workers.fetch_add(1, std::memory_order_seq_cst);
+    }
+
+    // A concurrent publisher may have observed this worker as available.
+    // Recheck when taking work can make every worker busy.
+    if (blocked_in_sync_wait.load(std::memory_order_seq_cst) != 0 &&
+        (pending_cont.load(std::memory_order_seq_cst) != 0 ||
+         emergency_count.load(std::memory_order_acquire) != 0)) {
+      notify_work();
     }
 
     const auto mode =
@@ -777,9 +881,13 @@ void FixedThreadPool::State::run_worker(size_t index, bool overflow) noexcept {
             ? TaskRunMode::kShutdownStop
             : TaskRunMode::kExecute;
     node->execute(node, mode);
-    finish_task();
     if (!overflow) busy_primary.fetch_sub(1, std::memory_order_release);
-    busy_workers.fetch_sub(1, std::memory_order_release);
+    busy_workers.fetch_sub(1, std::memory_order_seq_cst);
+    finish_task();
+    if (!overflow && emergency_count.load(std::memory_order_acquire) != 0) {
+      detail::emit_fixed_pool_test_event(
+          detail::FixedPoolTestEvent::kWorkerIdleWithEmergency);
+    }
   }
 }
 
