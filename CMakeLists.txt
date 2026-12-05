@@ -150,8 +150,12 @@ endif()
 
 add_library(
   theta-thread-pool STATIC
-  src/fixed_thread_pool.cpp src/work_stealing_thread_pool.cpp
-  src/edf_thread_pool.cpp src/throttling_thread_pool.cpp
+  src/fixed_thread_pool.cpp
+  src/work_stealing_thread_pool.cpp
+  src/edf_thread_pool.cpp
+  src/throttling_thread_pool.cpp
+  src/mutex_thread_pool.cpp
+  src/sharded_thread_pool.cpp
   ${THETA_THREAD_POOL_FALLBACK_SRCS})
 add_library(theta::theta-thread-pool ALIAS theta-thread-pool)
 add_library(theta::thread-pool ALIAS theta-thread-pool)
@@ -220,6 +224,22 @@ if(BUILD_TESTING)
                         PRIVATE theta::theta-thread-pool GTest::gtest_main)
   gtest_discover_tests(
     throttling_thread_pool_tests DISCOVERY_TIMEOUT 10
+    PROPERTIES
+    TIMEOUT 60)
+
+  add_executable(mutex_thread_pool_tests tests/mutex_thread_pool_test.cpp)
+  target_link_libraries(mutex_thread_pool_tests PRIVATE theta::theta-thread-pool
+                                                        GTest::gtest_main)
+  gtest_discover_tests(
+    mutex_thread_pool_tests DISCOVERY_TIMEOUT 10
+    PROPERTIES
+    TIMEOUT 60)
+
+  add_executable(sharded_thread_pool_tests tests/sharded_thread_pool_test.cpp)
+  target_link_libraries(sharded_thread_pool_tests
+                        PRIVATE theta::theta-thread-pool GTest::gtest_main)
+  gtest_discover_tests(
+    sharded_thread_pool_tests DISCOVERY_TIMEOUT 10
     PROPERTIES
     TIMEOUT 60)
 endif()
