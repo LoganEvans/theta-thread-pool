@@ -134,6 +134,7 @@ struct PoolManualSender {
 };
 
 struct EmergencyClaimGates {
+  bool pause_drainer{true};
   std::latch claim_paused{1};
   std::latch resume_claim{1};
   std::latch drainer_idle{1};
@@ -144,14 +145,14 @@ struct EmergencyClaimGates {
 struct FixedPoolRaceEvents {
   using Event = theta::detail::FixedPoolTestEvent;
 
-  static inline FixedPoolRaceEvents* active{nullptr};
+  static inline std::atomic<FixedPoolRaceEvents*> active{nullptr};
 
   FixedPoolRaceEvents(const theta::FixedThreadPool& pool,
                       EmergencyClaimGates* gates = nullptr) noexcept
       : identity(pool.pool_identity()),
         emergency(gates),
         original(theta::detail::fixed_pool_faults_for_test()) {
-    active = this;
+    active.store(this, std::memory_order_release);
     auto faults = original;
     faults.on_event = &on_event;
     if (gates != nullptr) faults.on_before_emergency_claim = &before_claim;
@@ -163,14 +164,16 @@ struct FixedPoolRaceEvents {
 
   ~FixedPoolRaceEvents() {
     theta::detail::set_fixed_pool_faults_for_test(original);
-    active = nullptr;
+    active.store(nullptr, std::memory_order_release);
   }
 
   static void before_claim() noexcept {
-    if (theta::detail::current_worker_context().pool != active->identity) {
+    auto* ptr = active.load(std::memory_order_acquire);
+    if (ptr == nullptr ||
+        theta::detail::current_worker_context().pool != ptr->identity) {
       return;
     }
-    auto& gates = *active->emergency;
+    auto& gates = *ptr->emergency;
     if (!gates.claim_paused.try_wait()) {
       gates.claim_paused.count_down();
       gates.resume_claim.wait();
@@ -178,16 +181,21 @@ struct FixedPoolRaceEvents {
   }
 
   static void on_event(Event event) noexcept {
-    if (theta::detail::current_worker_context().pool != active->identity) {
+    auto* ptr = active.load(std::memory_order_acquire);
+    if (ptr == nullptr ||
+        theta::detail::current_worker_context().pool != ptr->identity) {
       return;
     }
-    auto& probe = *active;
+    auto& probe = *ptr;
     switch (event) {
       case Event::kSyncWaitEntered:
         ++probe.sync_wait_entries;
         break;
       case Event::kParkProbe:
-        probe.completed_at_park.store(probe.completed.load());
+        ++probe.park_probes;
+        probe.completed_at_park.store(
+            probe.completed.load(std::memory_order_acquire),
+            std::memory_order_release);
         break;
       case Event::kHelperParking:
         ++probe.helper_parks;
@@ -196,15 +204,16 @@ struct FixedPoolRaceEvents {
         ++probe.eligible_helper_parks;
         break;
       case Event::kWorkerIdleWithEmergency:
-        if (auto* gates = probe.emergency; gates != nullptr &&
-                                           gates->first_ran.load() &&
-                                           !gates->drainer_idle.try_wait()) {
+        if (auto* gates = probe.emergency;
+            gates != nullptr && gates->pause_drainer &&
+            gates->first_ran.load(std::memory_order_acquire) &&
+            !gates->drainer_idle.try_wait()) {
           gates->drainer_idle.count_down();
           gates->resume_drainer.wait();
         }
         break;
       case Event::kEmergencyDeferred:
-        probe.deferred.store(true);
+        probe.deferred.store(true, std::memory_order_release);
         break;
     }
   }
@@ -221,6 +230,7 @@ struct FixedPoolRaceEvents {
   std::atomic<size_t> sync_wait_entries{0};
   std::atomic<size_t> completed{0};
   std::atomic<size_t> completed_at_park{0};
+  std::atomic<size_t> park_probes{0};
   std::atomic<size_t> helper_parks{0};
   std::atomic<size_t> eligible_helper_parks{0};
   std::atomic<bool> deferred{false};
@@ -261,6 +271,7 @@ TEST(FixedThreadPool, SpawnFailureWakesParkedSyncWait) {
   if (!entered) {
     pool.request_stop();
   } else {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
     FixedPoolRaceEvents::fail_overflow_thread();
   }
   pool.post([&] {
@@ -279,17 +290,24 @@ TEST(FixedThreadPool, ExternalPublicationRacesWorkerPark) {
   theta::FixedThreadPool pool(1);
   FixedPoolRaceEvents probe(pool);
   for (size_t i = 0; i < kIterations; ++i) {
-    const bool parked = wait_for_pool_event(
-        [&] { return probe.completed_at_park.load() == i; });
-    EXPECT_TRUE(parked) << i;
-    if (!parked) break;
-    pool.post([&] { ++probe.completed; });
+    const bool ready = wait_for_pool_event(
+        [&] { return probe.completed.load(std::memory_order_acquire) == i; });
+    EXPECT_TRUE(ready) << i;
+    if (!ready) break;
+    for (size_t s = 0; s < (i & 31U); ++s) {
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    pool.post([&] { probe.completed.fetch_add(1, std::memory_order_release); });
   }
-  EXPECT_TRUE(wait_for_pool_event(
-      [&] { return probe.completed_at_park.load() == kIterations; }));
-  pool.request_stop();
+  EXPECT_TRUE(wait_for_pool_event([&] {
+    return probe.completed.load(std::memory_order_acquire) == kIterations;
+  }));
+  EXPECT_TRUE(wait_for_pool_event([&] {
+    return probe.completed_at_park.load(std::memory_order_acquire) ==
+           kIterations;
+  }));
   pool.join();
-  EXPECT_EQ(probe.completed.load(), kIterations);
+  EXPECT_EQ(probe.completed.load(std::memory_order_acquire), kIterations);
 }
 
 TEST(FixedThreadPool, CrossPoolSyncWaitKeepsExternalTasksOnPrimary) {
@@ -390,6 +408,67 @@ TEST(FixedThreadPool, EmergencyClaimDefersToIdlePrimaryWithHelperParked) {
 
   EXPECT_TRUE(gates.first_ran.load());
   EXPECT_EQ(second_executor, drainer);
+}
+
+TEST(FixedThreadPool, EmergencyClaimHandlesStalePrecheckAfterDrainerParks) {
+  EmergencyClaimGates gates;
+  gates.pause_drainer = false;
+  PoolManualCompletion completion;
+  std::latch publish{1};
+  std::latch allow_drain{1};
+  std::atomic<bool> publisher_running{false};
+  std::thread::id drainer;
+  std::thread::id waiter_tid;
+  std::thread::id second_executor;
+  theta::FixedThreadPool pool(2);
+  FixedPoolRaceEvents probe(pool, &gates);
+
+  pool.post([&] {
+    drainer = std::this_thread::get_id();
+    publisher_running.store(true, std::memory_order_release);
+    publish.wait();
+    pool.enqueue_continuation(theta::detail::make_detached_task(
+        [&] { gates.first_ran.store(true, std::memory_order_release); }));
+    allow_drain.wait();
+  });
+  EXPECT_TRUE(wait_for_pool_event(
+      [&] { return publisher_running.load(std::memory_order_acquire); }));
+
+  pool.post([&] {
+    waiter_tid = std::this_thread::get_id();
+    auto work = PoolManualSender{&completion} |
+                ex::continues_on(pool.scheduler()) | ex::then([&]() noexcept {
+                  second_executor = std::this_thread::get_id();
+                });
+    EXPECT_TRUE(ex::sync_wait(std::move(work)));
+  });
+
+  EXPECT_TRUE(wait_for_pool_event([&] {
+    return publisher_running.load(std::memory_order_acquire) &&
+           probe.sync_wait_entries.load(std::memory_order_acquire) != 0;
+  }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+  FixedPoolRaceEvents::fail_overflow_thread();
+  publish.count_down();
+  EXPECT_TRUE(
+      wait_for_pool_event([&] { return gates.claim_paused.try_wait(); }));
+
+  const size_t parks_before = probe.park_probes.load(std::memory_order_acquire);
+  allow_drain.count_down();
+  EXPECT_TRUE(wait_for_pool_event([&] {
+    return gates.first_ran.load(std::memory_order_acquire) &&
+           probe.park_probes.load(std::memory_order_acquire) > parks_before;
+  }));
+
+  completion.complete();
+  gates.resume_claim.count_down();
+  pool.join();
+
+  EXPECT_TRUE(gates.first_ran.load(std::memory_order_acquire));
+  EXPECT_EQ(second_executor, drainer);
+  EXPECT_NE(second_executor, waiter_tid);
+  EXPECT_FALSE(probe.deferred.load(std::memory_order_acquire));
 }
 
 TEST(FixedThreadPool, EligibleOverflowHelperLeavesBothExternalQueuesAlone) {
@@ -1579,39 +1658,42 @@ TEST(NiceRequests, FallsBackFromTokenToTidToSetpriority) {
   ScopedMockNiceDriver driver;
   std::latch ready(1);
   std::latch finish(1);
-  int32_t reg_tid = 0;
-  uint64_t reg_tok = 0;
+  std::atomic<int32_t> reg_tid{0};
+  std::atomic<uint64_t> reg_tok{0};
   std::thread registered([&] {
-    reg_tok = theta::detail::register_worker_pi_thread();
-    reg_tid = theta::detail::current_tid();
+    reg_tok.store(theta::detail::register_worker_pi_thread(),
+                  std::memory_order_release);
+    reg_tid.store(theta::detail::current_tid(), std::memory_order_release);
     ready.count_down();
     finish.wait();
   });
   ready.wait();
 
-  EXPECT_NE(reg_tok, 0ULL);
+  const int32_t reg_tid_val = reg_tid.load(std::memory_order_acquire);
+  const uint64_t reg_tok_val = reg_tok.load(std::memory_order_acquire);
+  EXPECT_NE(reg_tok_val, 0ULL);
 
   // Valid token: routed through the registered table to the driver.
-  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, 6, reg_tok));
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid_val, 6, reg_tok_val));
   EXPECT_EQ(driver.apply_count.load(), 1U);
   EXPECT_EQ(driver.last_nice.load(), 6);
 
   // Stale token: falls back to the tid-based set_thread_base_nice.
   const uint64_t stale_tok = (uint64_t{999999} << 16) | 1ULL;
-  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, 4, stale_tok));
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid_val, 4, stale_tok));
   EXPECT_EQ(driver.apply_count.load(), 2U);
   EXPECT_EQ(driver.last_nice.load(), 4);
 
   // No token at all.
-  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid, 0, 0ULL));
+  EXPECT_TRUE(theta::detail::set_worker_nice(reg_tid_val, 0, 0ULL));
   EXPECT_EQ(driver.apply_count.load(), 3U);
   EXPECT_EQ(driver.last_nice.load(), 0);
 
   std::latch unreg_ready(1);
   std::latch unreg_finish(1);
-  int32_t unreg_tid = 0;
+  std::atomic<int32_t> unreg_tid{0};
   std::thread unregistered([&] {
-    unreg_tid = theta::detail::current_tid();
+    unreg_tid.store(theta::detail::current_tid(), std::memory_order_release);
     unreg_ready.count_down();
     unreg_finish.wait();
   });
@@ -1621,12 +1703,13 @@ TEST(NiceRequests, FallsBackFromTokenToTidToSetpriority) {
   // ::setpriority fallback, whose result depends on the sandbox's seccomp
   // policy. Mirror it and require the same outcome without touching the
   // driver.
-  const int unreg_nice = thread_nice(unreg_tid);
+  const int32_t unreg_tid_val = unreg_tid.load(std::memory_order_acquire);
+  const int unreg_nice = thread_nice(unreg_tid_val);
   const bool raw_setprio_ok =
-      (::setpriority(PRIO_PROCESS, static_cast<id_t>(unreg_tid), unreg_nice) ==
-       0);
+      (::setpriority(PRIO_PROCESS, static_cast<id_t>(unreg_tid_val),
+                     unreg_nice) == 0);
   const unsigned applies_before = driver.apply_count.load();
-  EXPECT_EQ(theta::detail::set_worker_nice(unreg_tid, unreg_nice, 0ULL),
+  EXPECT_EQ(theta::detail::set_worker_nice(unreg_tid_val, unreg_nice, 0ULL),
             raw_setprio_ok);
   EXPECT_EQ(driver.apply_count.load(), applies_before);
 
